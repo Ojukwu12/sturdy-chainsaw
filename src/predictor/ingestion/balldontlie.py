@@ -98,6 +98,13 @@ def fetch_and_ingest_games(
     if not key:
         raise RuntimeError("BALLDONTLIE_API_KEY is not configured")
 
+    # Without a date/season filter, balldontlie /v1/games returns games starting from 1979.
+    # Default to a rolling recent + upcoming window that fits within the 5 req/min free tier.
+    if not start_date and not end_date and not seasons:
+        today = datetime.now(timezone.utc).date()
+        start_date = (today - timedelta(days=30)).isoformat()
+        end_date = (today + timedelta(days=14)).isoformat()
+
     ingestion_id = start_ingestion_run(
         db,
         source_name=SOURCE_NAME,
