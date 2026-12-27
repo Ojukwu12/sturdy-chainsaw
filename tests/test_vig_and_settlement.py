@@ -40,6 +40,36 @@ class TestVigAndSettlement(unittest.TestCase):
         self.assertAlmostEqual(rps_1x2((1.0, 0.0, 0.0), (1, 0, 0)), 0.0, places=8)
         self.assertGreater(rps_1x2((0.0, 0.0, 1.0), (1, 0, 0)), rps_1x2((0.0, 1.0, 0.0), (1, 0, 0)))
 
+    def test_period_and_corner_markets_settle_from_period_stats(self) -> None:
+        first_half = settle_selection(
+            market="first_half_totals", selection="over", line_value=0.5,
+            home_score=2, away_score=1, home_half_score=1, away_half_score=0,
+        )
+        self.assertEqual(first_half.status, "win")
+        second_half = settle_selection(
+            market="second_half_totals", selection="under", line_value=2.5,
+            home_score=2, away_score=1, home_half_score=1, away_half_score=0,
+        )
+        self.assertEqual(second_half.status, "win")
+        corner_result = settle_selection(
+            market="corners_totals", selection="over", line_value=8.5,
+            home_score=2, away_score=1, home_corners=5, away_corners=4,
+        )
+        self.assertEqual(corner_result.status, "win")
+        quarter_result = settle_selection(
+            market="quarter_1_moneyline", selection="home", line_value=None,
+            home_score=100, away_score=90,
+            period_scores={"home_q1_score": 30, "away_q1_score": 25},
+        )
+        self.assertEqual(quarter_result.status, "win")
+        self.assertEqual(
+            settle_selection(
+                market="quarter_1_moneyline", selection="home", line_value=None,
+                home_score=100, away_score=90,
+            ).status,
+            "void",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

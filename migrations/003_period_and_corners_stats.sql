@@ -1,0 +1,14 @@
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS home_half_score INT CHECK (home_half_score IS NULL OR home_half_score >= 0);
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS away_half_score INT CHECK (away_half_score IS NULL OR away_half_score >= 0);
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS home_corners INT CHECK (home_corners IS NULL OR home_corners >= 0);
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS away_corners INT CHECK (away_corners IS NULL OR away_corners >= 0);
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS home_first_half_corners INT CHECK (home_first_half_corners IS NULL OR home_first_half_corners >= 0);
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS away_first_half_corners INT CHECK (away_first_half_corners IS NULL OR away_first_half_corners >= 0);
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS home_q1_score INT CHECK (home_q1_score IS NULL OR home_q1_score >= 0);
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS away_q1_score INT CHECK (away_q1_score IS NULL OR away_q1_score >= 0);
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS home_q2_score INT CHECK (home_q2_score IS NULL OR home_q2_score >= 0);
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS away_q2_score INT CHECK (away_q2_score IS NULL OR away_q2_score >= 0);
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS home_q3_score INT CHECK (home_q3_score IS NULL OR home_q3_score >= 0);
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS away_q3_score INT CHECK (away_q3_score IS NULL OR away_q3_score >= 0);
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS home_q4_score INT CHECK (home_q4_score IS NULL OR home_q4_score >= 0);
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS away_q4_score INT CHECK (away_q4_score IS NULL OR away_q4_score >= 0);

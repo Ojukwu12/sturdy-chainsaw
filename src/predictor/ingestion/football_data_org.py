@@ -60,6 +60,7 @@ def ingest_matches_payload(
             raw_status = str(m.get("status", "SCHEDULED")).upper()
             status = STATUS_MAP.get(raw_status, "scheduled")
             ft = (m.get("score") or {}).get("fullTime") or {}
+            ht = (m.get("score") or {}).get("halfTime") or {}
             home_score = ft.get("home") if status == "finished" else None
             away_score = ft.get("away") if status == "finished" else None
             if status == "finished" and (home_score is None or away_score is None):
@@ -72,7 +73,7 @@ def ingest_matches_payload(
             away_id = resolve_or_create_team(
                 db, league_code=league_code, source_name=SOURCE_NAME, raw_name=str(away_raw), conn=conn
             )
-            upsert_match(
+            match_id = upsert_match(
                 db,
                 league_code=league_code,
                 season=season,
@@ -92,6 +93,16 @@ def ingest_matches_payload(
                 result_ingested_at=datetime.now(timezone.utc) if status == "finished" else None,
                 conn=conn,
             )
+            if status == "finished" and ht.get("home") is not None and ht.get("away") is not None:
+                db.execute(
+                    """
+                    UPDATE matches
+                    SET home_half_score = ?, away_half_score = ?
+                    WHERE match_id = ?
+                    """,
+                    (int(ht["home"]), int(ht["away"]), match_id),
+                    conn=conn,
+                )
             upserted += 1
     return {"matches_upserted": upserted}
 

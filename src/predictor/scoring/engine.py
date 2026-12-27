@@ -56,7 +56,11 @@ def score_forecasts(
         params.append(league_code)
 
     sql = f"""
-        SELECT f.*, m.home_score, m.away_score, m.status AS match_status, lr.sport_family
+        SELECT f.*, m.home_score, m.away_score, m.status AS match_status, lr.sport_family,
+               m.home_half_score, m.away_half_score, m.home_corners, m.away_corners,
+               m.home_first_half_corners, m.away_first_half_corners,
+               m.home_q1_score, m.away_q1_score, m.home_q2_score, m.away_q2_score,
+               m.home_q3_score, m.away_q3_score, m.home_q4_score, m.away_q4_score
         FROM {table} f
         JOIN matches m ON m.match_id = f.match_id
         JOIN league_registry lr ON lr.league_code = f.league_code
@@ -112,6 +116,17 @@ def score_forecasts(
                 home_score=r["home_score"],
                 away_score=r["away_score"],
                 match_status=r["match_status"],
+                home_half_score=r["home_half_score"],
+                away_half_score=r["away_half_score"],
+                home_corners=r["home_corners"],
+                away_corners=r["away_corners"],
+                home_first_half_corners=r["home_first_half_corners"],
+                away_first_half_corners=r["away_first_half_corners"],
+                period_scores={
+                    f"{side}_q{quarter}_score": r[f"{side}_q{quarter}_score"]
+                    for side in ("home", "away")
+                    for quarter in range(1, 5)
+                },
             )
             prob = float(r["probability"])
             if settlement.outcome_realized is not None:

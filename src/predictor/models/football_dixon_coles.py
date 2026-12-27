@@ -237,6 +237,20 @@ def build_scoreline_grid(lam: float, mu: float, rho: float, max_goals: int = 12)
     return [[cell * inv_total for cell in row] for row in grid]
 
 
+def _poisson_over_under(mean: float, line: float) -> tuple[float, float, float]:
+    """Return over, push, under probabilities for a discrete Poisson total."""
+    if mean <= 0.0:
+        return (0.0, 1.0, 0.0) if line == 0.0 else (0.0, 0.0, 1.0)
+    max_value = max(40, int(mean + 12.0 * math.sqrt(mean) + 10))
+    probabilities = [math.exp(-mean)]
+    for k in range(1, max_value + 1):
+        probabilities.append(probabilities[-1] * mean / k)
+    over = sum(probabilities[k] for k in range(max_value + 1) if k > line)
+    push = sum(probabilities[k] for k in range(max_value + 1) if k == line)
+    under = max(0.0, 1.0 - over - push)
+    return over, push, under
+
+
 class FootballDixonColesPlugin:
     name = "football_dixon_coles"
     version = "2.0.0"
@@ -274,6 +288,50 @@ class FootballDixonColesPlugin:
             counts[at] = counts.get(at, 0) + 1
             data.append((ht, at, hs, asc, w))
 
+        half_rows = [
+            m for m in training_matches
+            if m.get("home_half_score") is not None
+            and m.get("away_half_score") is not None
+            and m.get("home_score") is not None
+            and m.get("away_score") is not None
+        ]
+        half_home_total = sum(int(m["home_score"]) for m in half_rows)
+        half_away_total = sum(int(m["away_score"]) for m in half_rows)
+        half_home_share = (
+            sum(int(m["home_half_score"]) for m in half_rows) / half_home_total
+            if half_home_total else None
+        )
+        half_away_share = (
+            sum(int(m["away_half_score"]) for m in half_rows) / half_away_total
+            if half_away_total else None
+        )
+        if half_home_share is not None:
+            half_home_share = max(0.1, min(0.8, half_home_share))
+        if half_away_share is not None:
+            half_away_share = max(0.1, min(0.8, half_away_share))
+        corner_rows = [
+            m for m in training_matches
+            if m.get("home_corners") is not None and m.get("away_corners") is not None
+        ]
+        first_half_corner_rows = [
+            m for m in training_matches
+            if m.get("home_first_half_corners") is not None
+            and m.get("away_first_half_corners") is not None
+        ]
+        corner_home_mean = (
+            sum(float(m["home_corners"]) for m in corner_rows) / len(corner_rows)
+            if corner_rows else None
+        )
+        corner_away_mean = (
+            sum(float(m["away_corners"]) for m in corner_rows) / len(corner_rows)
+            if corner_rows else None
+        )
+        first_half_corner_mean = (
+            sum(float(m["home_first_half_corners"]) + float(m["away_first_half_corners"])
+                for m in first_half_corner_rows) / len(first_half_corner_rows)
+            if first_half_corner_rows else None
+        )
+
         teams = sorted(teams_set)
         n_teams = len(teams)
         if n_teams < 2 or not data:
@@ -290,6 +348,14 @@ class FootballDixonColesPlugin:
                     "attack": {},
                     "defense": {},
                     "league_avg_goals": 1.35,
+                    "half_training_matches": len(half_rows),
+                    "half_home_share": half_home_share,
+                    "half_away_share": half_away_share,
+                    "corner_training_matches": len(corner_rows),
+                    "corner_home_mean": corner_home_mean,
+                    "corner_away_mean": corner_away_mean,
+                    "first_half_corner_training_matches": len(first_half_corner_rows),
+                    "first_half_corner_mean": first_half_corner_mean,
                 },
                 team_match_counts=counts,
             )
@@ -389,6 +455,14 @@ class FootballDixonColesPlugin:
                 "attack": attack_map,
                 "defense": defense_map,
                 "league_avg_goals": round(0.5 * (avg_home + avg_away), 4),
+                "half_training_matches": len(half_rows),
+                "half_home_share": half_home_share,
+                "half_away_share": half_away_share,
+                "corner_training_matches": len(corner_rows),
+                "corner_home_mean": corner_home_mean,
+                "corner_away_mean": corner_away_mean,
+                "first_half_corner_training_matches": len(first_half_corner_rows),
+                "first_half_corner_mean": first_half_corner_mean,
             },
             team_match_counts=counts,
         )
@@ -458,6 +532,9 @@ class FootballDixonColesPlugin:
             "home_news_events": list(hn.event_ids),
             "away_news_events": list(an.event_ids),
             "grid_sum": round(grid_sum, 10),
+            "half_history_matches": int(model.params.get("half_training_matches", 0)),
+            "corner_history_matches": int(model.params.get("corner_training_matches", 0)),
+            "first_half_corner_history_matches": int(model.params.get("first_half_corner_training_matches", 0)),
         }
 
         preds: list[MarketPrediction] = []
@@ -499,6 +576,42 @@ class FootballDixonColesPlugin:
                 preds.append(MarketPrediction("totals", "over", lv, er, jm, pw, phw, pp, phl, pl, er, drivers))
                 pw_u, phw_u, pp_u, phl_u, pl_u, er_u = _derive_line_distribution(grid, lv, lambda i, j, l: l - (i + j))
                 preds.append(MarketPrediction("totals", "under", lv, er_u, jm, pw_u, phw_u, pp_u, phl_u, pl_u, er_u, drivers))
+
+        min_period_matches = int(sport_config.get("min_period_matches", 30))
+        if (
+            int(model.params.get("half_training_matches", 0)) >= min_period_matches
+            and model.params.get("half_home_share") is not None
+            and model.params.get("half_away_share") is not None
+        ):
+            h_share = float(model.params["half_home_share"])
+            a_share = float(model.params["half_away_share"])
+            first_grid = build_scoreline_grid(lam * h_share, mu * a_share, rho, max_goals=max_goals)
+            second_grid = build_scoreline_grid(lam * (1.0 - h_share), mu * (1.0 - a_share), rho, max_goals=max_goals)
+            for market, half_grid in (("first_half_totals", first_grid), ("second_half_totals", second_grid)):
+                lines = sorted(set(float(x) for x in sport_config.get("half_total_lines", [0.5, 1.5, 2.5])))
+                for lv in lines:
+                    pw, phw, pp, phl, pl, er = _derive_line_distribution(
+                        half_grid, lv, lambda i, j, l: (i + j) - l
+                    )
+                    preds.append(MarketPrediction(market, "over", lv, er, jm, pw, phw, pp, phl, pl, er, drivers))
+                    pw_u, phw_u, pp_u, phl_u, pl_u, er_u = _derive_line_distribution(
+                        half_grid, lv, lambda i, j, l: l - (i + j)
+                    )
+                    preds.append(MarketPrediction(market, "under", lv, er_u, jm, pw_u, phw_u, pp_u, phl_u, pl_u, er_u, drivers))
+
+        if int(model.params.get("corner_training_matches", 0)) >= min_period_matches:
+            mean_corners = float(model.params["corner_home_mean"]) + float(model.params["corner_away_mean"])
+            for lv in sport_config.get("corners_total_lines", [7.5, 8.5, 9.5, 10.5, 11.5]):
+                over, push, under = _poisson_over_under(mean_corners, float(lv))
+                preds.append(MarketPrediction("corners_totals", "over", float(lv), over + 0.5 * push, "marginal_fallback", over, 0.0, push, 0.0, under, over + 0.5 * push, drivers))
+                preds.append(MarketPrediction("corners_totals", "under", float(lv), under + 0.5 * push, "marginal_fallback", under, 0.0, push, 0.0, over, under + 0.5 * push, drivers))
+
+        if int(model.params.get("first_half_corner_training_matches", 0)) >= min_period_matches:
+            mean_corners = float(model.params["first_half_corner_mean"])
+            for lv in sport_config.get("first_half_corners_total_lines", [3.5, 4.5, 5.5]):
+                over, push, under = _poisson_over_under(mean_corners, float(lv))
+                preds.append(MarketPrediction("first_half_corners_totals", "over", float(lv), over + 0.5 * push, "marginal_fallback", over, 0.0, push, 0.0, under, over + 0.5 * push, drivers))
+                preds.append(MarketPrediction("first_half_corners_totals", "under", float(lv), under + 0.5 * push, "marginal_fallback", under, 0.0, push, 0.0, over, under + 0.5 * push, drivers))
 
         if "team_total_home" in enabled_markets:
             for lv in sport_config.get("team_total_lines", [0.5, 1.5, 2.5]):

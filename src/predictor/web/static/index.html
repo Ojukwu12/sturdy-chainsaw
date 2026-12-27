@@ -63,9 +63,12 @@
         <div class="panel-header">
           <div>
             <h2>Recommended Today</h2>
-            <p class="muted small-text">Top model selections by upcoming match. At least 4 appear when enough forecasts are available.</p>
+            <p class="muted small-text">Model-ranked picks, plus up to four low-probability longshots only when odds imply positive value.</p>
           </div>
-          <button id="refresh-recommendations" class="btn small">Refresh</button>
+          <div class="row-gap">
+            <span id="recommendation-page" class="pill">—</span>
+            <button id="refresh-recommendations" class="btn small">Next 4 picks</button>
+          </div>
         </div>
         <div id="recommendations-grid" class="recommendation-grid"></div>
       </section>
@@ -177,7 +180,7 @@
 
           <div class="card">
             <h3>Import Basketball CSV</h3>
-            <p class="muted small-text">Columns: <code>date,season,home_team,away_team,home_score,away_score[,went_to_ot,ml_home,ml_away,spread_line,...]</code></p>
+            <p class="muted small-text">Columns: <code>date,season,home_team,away_team,home_score,away_score</code>; optional quarter stats: <code>home_q1,away_q1,...,home_q4,away_q4</code>.</p>
             <form id="csv-form" class="form-stack">
               <select name="league_code">
                 <option value="NBA">NBA</option>
@@ -288,6 +291,21 @@
             <span class="docs-number">08</span>
             <h3>Ledgers are append-only</h3>
             <p>Live forecasts, backtests, audit entries, and team news are not edited or deleted. Re-running creates a new model run, while the interface defaults to the latest run.</p>
+          </article>
+          <article class="docs-card">
+            <span class="docs-number">09</span>
+            <h3>Quarter / half markets need period history</h3>
+            <p>Quarter markets appear only after at least 40 imported NBA games include all four quarter scores. Football half-goal markets and corner totals need at least 30 imported matches with those statistics. Re-sync football history after deploying the stats update. The existing feeds do not provide first-half corners by default.</p>
+          </article>
+          <article class="docs-card">
+            <span class="docs-number">10</span>
+            <h3>NBA backtests need historical seasons</h3>
+            <p>BallDontLie sync intentionally fetches a short recent/upcoming window. Import historical NBA CSV seasons to build meaningful walk-forward tests; the backtest cannot evaluate seasons that are not in the database.</p>
+          </article>
+          <article class="docs-card">
+            <span class="docs-number">11</span>
+            <h3>Odds quota is shared</h3>
+            <p>The configured 500-credit plan pays by requested markets × regions. Standard NBA sync requests moneyline, spreads, and totals; quarter prices are not included. Availability of period markets depends on the bookmaker/API market catalog and must be checked before spending credits.</p>
           </article>
         </div>
       </section>

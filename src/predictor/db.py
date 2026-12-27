@@ -71,6 +71,20 @@ CREATE TABLE IF NOT EXISTS matches (
   home_score_reg      INTEGER CHECK (home_score_reg IS NULL OR home_score_reg >= 0),
   away_score_reg      INTEGER CHECK (away_score_reg IS NULL OR away_score_reg >= 0),
   went_to_ot          INTEGER NOT NULL DEFAULT 0 CHECK (went_to_ot IN (0, 1)),
+  home_half_score     INTEGER CHECK (home_half_score IS NULL OR home_half_score >= 0),
+  away_half_score     INTEGER CHECK (away_half_score IS NULL OR away_half_score >= 0),
+  home_corners        INTEGER CHECK (home_corners IS NULL OR home_corners >= 0),
+  away_corners        INTEGER CHECK (away_corners IS NULL OR away_corners >= 0),
+  home_first_half_corners INTEGER CHECK (home_first_half_corners IS NULL OR home_first_half_corners >= 0),
+  away_first_half_corners INTEGER CHECK (away_first_half_corners IS NULL OR away_first_half_corners >= 0),
+  home_q1_score       INTEGER CHECK (home_q1_score IS NULL OR home_q1_score >= 0),
+  away_q1_score       INTEGER CHECK (away_q1_score IS NULL OR away_q1_score >= 0),
+  home_q2_score       INTEGER CHECK (home_q2_score IS NULL OR home_q2_score >= 0),
+  away_q2_score       INTEGER CHECK (away_q2_score IS NULL OR away_q2_score >= 0),
+  home_q3_score       INTEGER CHECK (home_q3_score IS NULL OR home_q3_score >= 0),
+  away_q3_score       INTEGER CHECK (away_q3_score IS NULL OR away_q3_score >= 0),
+  home_q4_score       INTEGER CHECK (home_q4_score IS NULL OR home_q4_score >= 0),
+  away_q4_score       INTEGER CHECK (away_q4_score IS NULL OR away_q4_score >= 0),
   updated_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   CHECK (home_team_id <> away_team_id),
   CHECK (status <> 'finished' OR (home_score IS NOT NULL AND away_score IS NOT NULL))
@@ -460,6 +474,28 @@ class Database:
         if self.is_sqlite:
             with self.connect() as conn:
                 conn.executescript(SQLITE_SCHEMA)
+                existing_columns = {
+                    row["name"] for row in conn.execute("PRAGMA table_info(matches)").fetchall()
+                }
+                period_columns = (
+                    "home_half_score",
+                    "away_half_score",
+                    "home_corners",
+                    "away_corners",
+                    "home_first_half_corners",
+                    "away_first_half_corners",
+                    "home_q1_score",
+                    "away_q1_score",
+                    "home_q2_score",
+                    "away_q2_score",
+                    "home_q3_score",
+                    "away_q3_score",
+                    "home_q4_score",
+                    "away_q4_score",
+                )
+                for column in period_columns:
+                    if column not in existing_columns:
+                        conn.execute(f"ALTER TABLE matches ADD COLUMN {column} INTEGER")
             return
 
         if migrations_dir is None:

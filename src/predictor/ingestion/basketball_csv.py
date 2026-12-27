@@ -41,6 +41,20 @@ def ingest_basketball_csv_text(
             has_score = bool(hs_raw and as_raw)
             hs = int(float(hs_raw)) if has_score else None
             asc = int(float(as_raw)) if has_score else None
+            quarter_scores: dict[str, int | None] = {}
+            for quarter in range(1, 5):
+                for side in ("home", "away"):
+                    aliases = (
+                        f"{side}_q{quarter}_score",
+                        f"q{quarter}_{side}_score",
+                        f"q{quarter}_{side}",
+                        f"{side}_q{quarter}",
+                    )
+                    raw = next((row.get(key) for key in aliases if row.get(key) not in (None, "")), None)
+                    quarter_scores[f"{side}_q{quarter}_score"] = int(float(raw)) if raw is not None else None
+            has_quarters = all(value is not None for value in quarter_scores.values())
+            home_reg = sum(int(quarter_scores[f"home_q{i}_score"]) for i in range(1, 5)) if has_quarters else None
+            away_reg = sum(int(quarter_scores[f"away_q{i}_score"]) for i in range(1, 5)) if has_quarters else None
             ot_raw = (row.get("went_to_ot") or "0").strip().lower()
             went_to_ot = ot_raw in ("1", "true", "yes", "ot")
             status = "finished" if has_score else "scheduled"
@@ -64,11 +78,20 @@ def ingest_basketball_csv_text(
                 external_match_id=f"{league_code}:{date_raw}:{home_raw}:{away_raw}",
                 home_score=hs,
                 away_score=asc,
+                home_score_reg=home_reg,
+                away_score_reg=away_reg,
                 went_to_ot=went_to_ot,
                 finished_at=fin_at,
                 result_ingested_at=fin_at,
                 conn=conn,
             )
+            if any(value is not None for value in quarter_scores.values()):
+                assignments = ", ".join(f"{column} = COALESCE(?, {column})" for column in quarter_scores)
+                db.execute(
+                    f"UPDATE matches SET {assignments} WHERE match_id = ?",
+                    (*quarter_scores.values(), match_id),
+                    conn=conn,
+                )
             matches_upserted += 1
 
             close_ts = ko - timedelta(minutes=1)

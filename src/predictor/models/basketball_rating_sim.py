@@ -123,6 +123,7 @@ class BasketballRatingSimPlugin:
                     "pace_factor": {},
                     "residual_std": float(sport_config.get("score_std_dev", 11.8)),
                     "total_std": 16.5,
+                    "quarter_training_matches": 0,
                 },
                 team_match_counts=counts,
             )
@@ -174,6 +175,22 @@ class BasketballRatingSimPlugin:
                 for i2 in (hi, ai):
                     p_ata[i1][i2] += w
 
+        quarter_rows = [
+            m for m in training_matches
+            if all(m.get(f"{side}_q{q}_score") is not None for side in ("home", "away") for q in range(1, 5))
+            and float(m.get("home_score") or 0) > 0
+            and float(m.get("away_score") or 0) > 0
+        ]
+        quarter_home_shares: list[float] = []
+        quarter_away_shares: list[float] = []
+        if quarter_rows:
+            home_totals = [sum(float(m[f"home_q{q}_score"]) for m in quarter_rows) for q in range(1, 5)]
+            away_totals = [sum(float(m[f"away_q{q}_score"]) for m in quarter_rows) for q in range(1, 5)]
+            home_all = sum(float(m["home_score"]) for m in quarter_rows)
+            away_all = sum(float(m["away_score"]) for m in quarter_rows)
+            quarter_home_shares = [value / home_all for value in home_totals]
+            quarter_away_shares = [value / away_all for value in away_totals]
+
         sol = _solve_linear_system(ata, atb)
         p_sol = _solve_linear_system(p_ata, p_atb)
 
@@ -211,6 +228,9 @@ class BasketballRatingSimPlugin:
                 "pace_factor": pace_map,
                 "residual_std": round(max(8.0, min(18.0, emp_margin_std)), 4),
                 "total_std": round(max(10.0, min(28.0, emp_total_std)), 4),
+                "quarter_home_shares": quarter_home_shares,
+                "quarter_away_shares": quarter_away_shares,
+                "quarter_training_matches": len(quarter_rows),
             },
             team_match_counts=counts,
         )
@@ -291,6 +311,33 @@ class BasketballRatingSimPlugin:
             margins.append(float(hs - asc))
             totals.append(float(hs + asc))
 
+        quarter_margins: list[list[float]] = [[] for _ in range(4)]
+        quarter_totals: list[list[float]] = [[] for _ in range(4)]
+        min_period_matches = int(sport_config.get("min_period_matches", 40))
+        quarter_ready = int(model.params.get("quarter_training_matches", 0)) >= min_period_matches
+        if quarter_ready:
+            quarter_rng = random.Random(seed ^ 0x5EED5EED)
+            home_shares = model.params["quarter_home_shares"]
+            away_shares = model.params["quarter_away_shares"]
+            for _ in range(n_sims):
+                for quarter in range(4):
+                    h_share = float(home_shares[quarter])
+                    a_share = float(away_shares[quarter])
+                    common_scale = math.sqrt(max(0.01, 0.5 * (h_share + a_share)))
+                    common = quarter_rng.gauss(0.0, common_std * common_scale)
+                    home_q = max(
+                        0,
+                        int(round(exp_home * h_share + common
+                                  + quarter_rng.gauss(0.0, indep_std * math.sqrt(max(0.01, h_share))))),
+                    )
+                    away_q = max(
+                        0,
+                        int(round(exp_away * a_share + common
+                                  + quarter_rng.gauss(0.0, indep_std * math.sqrt(max(0.01, a_share))))),
+                    )
+                    quarter_margins[quarter].append(float(home_q - away_q))
+                    quarter_totals[quarter].append(float(home_q + away_q))
+
         expected_margin = sum(margins) / n_sims
         expected_total = sum(totals) / n_sims
         drivers = {
@@ -307,6 +354,7 @@ class BasketballRatingSimPlugin:
             "ot_rate": round(ot_count / n_sims, 4),
             "mc_simulations": n_sims,
             "seed": seed,
+            "quarter_history_matches": int(model.params.get("quarter_training_matches", 0)),
             "home_news_events": list(hn.event_ids),
             "away_news_events": list(an.event_ids),
         }
@@ -319,6 +367,34 @@ class BasketballRatingSimPlugin:
             pw, phw, pp, phl, pl, er = _dist_from_samples(margins, None)
             preds.append(MarketPrediction("moneyline", "home", None, pw, jm, pw, phw, pp, phl, pl, er, drivers))
             preds.append(MarketPrediction("moneyline", "away", None, pl, jm, pl, 0.0, pp, 0.0, pw, 1.0 - er, drivers))
+
+        if "quarter_markets" in enabled_markets and quarter_ready:
+            total_offsets = [float(x) for x in sport_config.get("quarter_total_offsets", [-4.5, -2.5, 0.5, 2.5, 4.5])]
+            for quarter, (q_margins, q_totals) in enumerate(zip(quarter_margins, quarter_totals), start=1):
+                home_wins = sum(m > 0 for m in q_margins) / n_sims
+                draws = sum(m == 0 for m in q_margins) / n_sims
+                away_wins = 1.0 - home_wins - draws
+                market = f"quarter_{quarter}_moneyline"
+                for selection, probability in (("home", home_wins), ("draw", draws), ("away", away_wins)):
+                    preds.append(MarketPrediction(market, selection, None, probability, jm, probability, 0.0, 0.0, 0.0, 1.0 - probability, probability, drivers))
+
+                base_total = round(sum(q_totals) / n_sims)
+                lines = sorted(
+                    set(round(base_total + offset, 1) for offset in total_offsets)
+                    | set((reference_lines or {}).get(f"quarter_{quarter}_totals", []))
+                )
+                for line in lines:
+                    over = sum(total > line for total in q_totals) / n_sims
+                    push = sum(total == line for total in q_totals) / n_sims
+                    under = 1.0 - over - push
+                    preds.append(MarketPrediction(
+                        f"quarter_{quarter}_totals", "over", line, over + 0.5 * push,
+                        jm, over, 0.0, push, 0.0, under, over + 0.5 * push, drivers,
+                    ))
+                    preds.append(MarketPrediction(
+                        f"quarter_{quarter}_totals", "under", line, under + 0.5 * push,
+                        jm, under, 0.0, push, 0.0, over, under + 0.5 * push, drivers,
+                    ))
 
         if "spread" in enabled_markets:
             base_line = round((exp_away - exp_home) * 2.0) / 2.0

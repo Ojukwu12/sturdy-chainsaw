@@ -2,7 +2,7 @@
   const $ = (s) => document.querySelector(s);
   const $$ = (s) => Array.from(document.querySelectorAll(s));
 
-  let state = { leagues: [], selectedLeague: "ES1", sportFilter: "" };
+  let state = { leagues: [], selectedLeague: "ES1", sportFilter: "", recommendations: [], recommendationPage: 0 };
 
   function toast(msg, isError = false) {
     const el = $("#toast");
@@ -41,6 +41,25 @@
     return v === null || v === undefined ? "—" : Number(v).toFixed(digits);
   }
 
+  function displayMarket(market) {
+    const quarter = /^quarter_([1-4])_(moneyline|totals)$/.exec(market);
+    if (quarter) return `Q${quarter[1]} ${quarter[2] === "moneyline" ? "Winner" : "Total"}`;
+    const labels = {
+      first_half_totals: "First Half Goals",
+      second_half_totals: "Second Half Goals",
+      corners_totals: "Match Corners",
+      first_half_corners_totals: "First Half Corners",
+    };
+    return labels[market] || market;
+  }
+
+  function displaySelection(row) {
+    if (row.selection === "home") return row.home_team_name;
+    if (row.selection === "away") return row.away_team_name;
+    if (row.selection === "draw") return "Draw";
+    return row.selection;
+  }
+
   function renderLeagueSelect() {
     const sel = $("#league-selector");
     if ($("#sport-filter").value !== state.sportFilter) {
@@ -73,6 +92,10 @@
       ["double_chance", "Double Chance"],
       ["btts", "Both Teams to Score"],
       ["totals", "Totals"],
+      ["first_half_totals", "First Half Goals O/U"],
+      ["second_half_totals", "Second Half Goals O/U"],
+      ["corners_totals", "Match Corners O/U"],
+      ["first_half_corners_totals", "First Half Corners O/U"],
       ["team_total_home", "Home Team Total"],
       ["team_total_away", "Away Team Total"],
       ["asian_handicap", "Asian Handicap"],
@@ -85,6 +108,10 @@
       ["moneyline", "Moneyline"],
       ["spread", "Spread"],
       ["totals", "Totals"],
+      ...[1, 2, 3, 4].flatMap((q) => [
+        [`quarter_${q}_moneyline`, `Q${q} Winner`],
+        [`quarter_${q}_totals`, `Q${q} Total O/U`],
+      ]),
       ["team_total_home", "Home Team Total"],
       ["team_total_away", "Away Team Total"],
     ];
@@ -149,10 +176,17 @@
     renderLeaguesTable();
   }
 
-  async function loadRecommendations() {
-    const params = new URLSearchParams({ limit: "8" });
+  async function loadRecommendations(advance = false) {
+    const params = new URLSearchParams({ limit: "12" });
     if (state.selectedLeague) params.set("league_code", state.selectedLeague);
     const rows = await api(`/api/recommendations?${params}`);
+    state.recommendations = rows;
+    const pageCount = Math.max(1, Math.ceil(rows.length / 4));
+    if (advance && rows.length) state.recommendationPage = (state.recommendationPage + 1) % pageCount;
+    else state.recommendationPage = 0;
+    $("#recommendation-page").textContent = rows.length
+      ? `${state.recommendationPage * 4 + 1}–${Math.min((state.recommendationPage + 1) * 4, rows.length)} of ${rows.length}`
+      : "0 picks";
     const grid = $("#recommendations-grid");
     if (!rows.length) {
       grid.innerHTML =
@@ -160,26 +194,27 @@
       return;
     }
     grid.innerHTML = rows
-      .slice(0, 4)
+      .slice(state.recommendationPage * 4, (state.recommendationPage + 1) * 4)
       .map((r, index) => {
         const line = r.line_value !== null && r.line_value !== undefined ? ` (${Number(r.line_value).toFixed(1)})` : "";
         const probability = Number(r.probability) * 100;
         const edge = r.edge === null || r.edge === undefined ? null : Number(r.edge) * 100;
         const odds = r.odds_at_forecast ? `@${Number(r.odds_at_forecast).toFixed(2)}` : "Odds pending";
         const kickoff = String(r.kickoff_at || r.match_kickoff).slice(0, 16).replace("T", " ");
+        const longshot = r.recommendation_type === "longshot";
         return `
           <article class="recommendation-card ${index === 0 ? "featured" : ""}">
             <div class="recommendation-card-head">
               <span class="pill">${kickoff} UTC</span>
-              <span class="badge ${r.price_status === "captured" ? "ok" : "muted"}">${r.price_status === "captured" ? "Odds live" : "Odds pending"}</span>
+              <span class="badge ${longshot ? "warn" : r.price_status === "captured" ? "ok" : "muted"}">${longshot ? "Longshot · value screened" : r.price_status === "captured" ? "Odds live" : "Odds pending"}</span>
             </div>
             <h3>${r.home_team_name} vs ${r.away_team_name}</h3>
             <div class="recommendation-pick">
-              <strong>${r.selection}${line}</strong>
+              <strong>${displaySelection(r)}${line}</strong>
               <span class="mono">${probability.toFixed(1)}%</span>
             </div>
             <div class="recommendation-card-foot">
-              <span class="mono">${r.market}</span>
+              <span class="mono">${displayMarket(r.market)}</span>
               <span class="mono">${odds}</span>
             </div>
             ${edge !== null ? `<div class="muted small-text">Estimated edge ${edge >= 0 ? "+" : ""}${edge.toFixed(1)}%</div>` : ""}
@@ -238,8 +273,8 @@
         <tr>
           <td class="mono">${String(r.kickoff_at).slice(0, 16).replace("T", " ")}</td>
           <td>${r.home_team_name} vs ${r.away_team_name}</td>
-          <td class="mono">${r.market}</td>
-          <td class="mono">${r.selection}${line}</td>
+          <td class="mono">${displayMarket(r.market)}</td>
+          <td class="mono">${displaySelection(r)}${line}</td>
           <td class="mono">${(Number(r.probability) * 100).toFixed(1)}%</td>
           <td><span class="badge ${statusClass}">${r.price_status}</span>${
             r.odds_at_forecast ? ` <span class="mono">@${Number(r.odds_at_forecast).toFixed(2)}</span>` : ""
@@ -348,6 +383,7 @@
 
   $("#league-selector").addEventListener("change", (e) => {
     state.selectedLeague = e.target.value;
+    state.recommendationPage = 0;
     $("#action-league-label").textContent = state.selectedLeague;
     loadForecasts().catch(() => {});
     loadCalibration().catch(() => {});
@@ -368,7 +404,7 @@
   });
 
   $("#refresh-forecasts").addEventListener("click", () => loadForecasts().catch((e) => toast(e.message, true)));
-  $("#refresh-recommendations").addEventListener("click", () => loadRecommendations().catch((e) => toast(e.message, true)));
+  $("#refresh-recommendations").addEventListener("click", () => loadRecommendations(true).catch((e) => toast(e.message, true)));
   $("#forecast-source").addEventListener("change", () => loadForecasts().catch(() => {}));
   $("#market-filter").addEventListener("change", () => loadForecasts().catch(() => {}));
   $("#selection-filter").addEventListener("change", () => loadForecasts().catch(() => {}));

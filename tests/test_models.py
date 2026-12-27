@@ -47,6 +47,24 @@ class TestSportPlugins(unittest.TestCase):
         self.assertLess(drivers_adj["lambda_home"], drivers["lambda_home"])
         self.assertTrue(preds_adj)
 
+        stats_training = [
+            {
+                **row,
+                "home_half_score": int(row["home_score"]) // 2,
+                "away_half_score": int(row["away_score"]) // 2,
+                "home_corners": 5,
+                "away_corners": 4,
+            }
+            for row in training
+        ]
+        stats_config = {**sport_cfg, "min_period_matches": 1}
+        stats_model = plugin.fit(stats_training, as_of_cutoff=cutoff, sport_config=stats_config)
+        stats_preds, _ = plugin.predict_match(stats_model, match=match, sport_config=stats_config)
+        stats_markets = {prediction.market for prediction in stats_preds}
+        self.assertIn("first_half_totals", stats_markets)
+        self.assertIn("second_half_totals", stats_markets)
+        self.assertIn("corners_totals", stats_markets)
+
     def test_basketball_mc_determinism_and_ot(self) -> None:
         db, cfg = make_test_env()
         seed_basketball_games(db)
@@ -68,8 +86,24 @@ class TestSportPlugins(unittest.TestCase):
 
         ml = {x.selection: x.probability for x in p1 if x.market == "moneyline"}
         self.assertAlmostEqual(ml["home"] + ml["away"], 1.0, places=6)
+        self.assertFalse(any(x.market.startswith("quarter_") for x in p1))
         self.assertGreaterEqual(d1["ot_rate"], 0.0)
 
+        period_training = []
+        for row in training:
+            item = dict(row)
+            for side in ("home", "away"):
+                score = int(row[f"{side}_score"])
+                quarter, remainder = divmod(score, 4)
+                for q in range(1, 5):
+                    item[f"{side}_q{q}_score"] = quarter + (1 if q <= remainder else 0)
+            period_training.append(item)
+        period_cfg = {**sport_cfg, "min_period_matches": 1}
+        period_model = plugin.fit(period_training, as_of_cutoff=cutoff, sport_config=period_cfg)
+        period_preds, _ = plugin.predict_match(period_model, match=match, sport_config=period_cfg, seed=12345)
+        q1_ml = {p.selection: p.probability for p in period_preds if p.market == "quarter_1_moneyline"}
+        self.assertAlmostEqual(sum(q1_ml.values()), 1.0, places=6)
+        self.assertTrue(any(p.market == "quarter_4_totals" for p in period_preds))
 
 if __name__ == "__main__":
     unittest.main()

@@ -50,6 +50,10 @@ sports:
       - "clean_sheet_home"
       - "clean_sheet_away"
     total_lines: [0.5, 1.5, 2.0, 2.25, 2.5, 2.75, 3.0, 3.5, 4.5]
+    half_total_lines: [0.5, 1.5, 2.0, 2.5, 3.5]
+    corners_total_lines: [7.5, 8.5, 9.5, 10.5, 11.5]
+    first_half_corners_total_lines: [3.5, 4.5, 5.5]
+    min_period_matches: 30
     team_total_lines: [0.5, 1.5, 2.5]
     ah_lines: [-2.0, -1.5, -1.25, -1.0, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
     correct_score_cap: 5
@@ -77,6 +81,9 @@ sports:
       - "totals"
       - "team_total_home"
       - "team_total_away"
+      - "quarter_markets"
+    min_period_matches: 40
+    quarter_total_offsets: [-4.5, -2.5, 0.5, 2.5, 4.5]
     spread_offsets: [-8.5, -6.5, -5.0, -4.5, -3.5, -2.5, -1.5, 0.0, 1.5, 2.5, 3.5, 4.5, 5.0, 6.5, 8.5]
     total_offsets: [-6.0, -3.5, -1.5, 0.0, 1.5, 3.5, 6.0]
 

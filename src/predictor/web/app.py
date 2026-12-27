@@ -360,7 +360,7 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
             if candidate_score > current_score:
                 best_by_match[row["match_id"]] = candidate
 
-        recommendations = sorted(
+        standard_picks = sorted(
             best_by_match.values(),
             key=lambda item: (
                 -1 if item["edge"] is not None else 0,
@@ -368,7 +368,33 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
                 item["kickoff_at"],
             ),
         )
-        return recommendations[:limit]
+        longshots_by_id: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            odds = row.get("odds_at_forecast")
+            probability = float(row["probability"])
+            if odds is None or probability > 0.20 or float(odds) < 5.0:
+                continue
+            edge = probability * float(odds) - 1.0
+            if edge < 0.05:
+                continue
+            candidate = dict(row)
+            candidate["edge"] = edge
+            candidate["recommendation_type"] = "longshot"
+            candidate["drivers_json"] = _parse_json_field(candidate.get("drivers_json"))
+            longshots_by_id[str(candidate["forecast_id"])] = candidate
+        longshots = sorted(
+            longshots_by_id.values(),
+            key=lambda item: (-float(item["edge"]), item["kickoff_at"]),
+        )[:4]
+
+        longshot_matches = {item["match_id"] for item in longshots}
+        standard_picks = [
+            item for item in standard_picks if item["match_id"] not in longshot_matches
+        ]
+        standard_picks = standard_picks[: max(0, limit - len(longshots))]
+        for item in standard_picks:
+            item["recommendation_type"] = "model_pick"
+        return standard_picks + longshots
 
     @app.get("/api/calibration")
     def get_calibration(

@@ -53,6 +53,13 @@ def settle_selection(
     home_score: int | None,
     away_score: int | None,
     match_status: str = "finished",
+    home_half_score: int | None = None,
+    away_half_score: int | None = None,
+    home_corners: int | None = None,
+    away_corners: int | None = None,
+    home_first_half_corners: int | None = None,
+    away_first_half_corners: int | None = None,
+    period_scores: dict[str, int | None] | None = None,
 ) -> SettlementResult:
     """Settle a single forecast selection against realized final scores."""
     if match_status != "finished" or home_score is None or away_score is None:
@@ -107,6 +114,49 @@ def settle_selection(
         lv = float(line_value)
         margin = (tot - lv) if sel == "over" else (lv - tot)
         return _settle_handicap_or_total(margin, lv)
+
+    if mkt in ("first_half_totals", "second_half_totals"):
+        if line_value is None or home_half_score is None or away_half_score is None:
+            return SettlementResult("void", None)
+        half_total = int(home_half_score) + int(away_half_score)
+        if mkt == "second_half_totals":
+            half_total = tot - half_total
+        lv = float(line_value)
+        margin = (half_total - lv) if sel == "over" else (lv - half_total)
+        return _settle_handicap_or_total(margin, lv)
+
+    if mkt in ("corners_totals", "first_half_corners_totals"):
+        if line_value is None:
+            return SettlementResult("void", None)
+        if mkt == "corners_totals":
+            if home_corners is None or away_corners is None:
+                return SettlementResult("void", None)
+            total_corners = int(home_corners) + int(away_corners)
+        else:
+            if home_first_half_corners is None or away_first_half_corners is None:
+                return SettlementResult("void", None)
+            total_corners = int(home_first_half_corners) + int(away_first_half_corners)
+        lv = float(line_value)
+        margin = (total_corners - lv) if sel == "over" else (lv - total_corners)
+        return _settle_handicap_or_total(margin, lv)
+
+    quarter_market = mkt.split("_")
+    if len(quarter_market) == 3 and quarter_market[0] == "quarter" and quarter_market[1] in ("1", "2", "3", "4"):
+        quarter = int(quarter_market[1])
+        scores = period_scores or {}
+        q_home = scores.get(f"home_q{quarter}_score")
+        q_away = scores.get(f"away_q{quarter}_score")
+        if q_home is None or q_away is None:
+            return SettlementResult("void", None)
+        q_diff = int(q_home) - int(q_away)
+        if quarter_market[2] == "moneyline":
+            actual = "home" if q_diff > 0 else ("draw" if q_diff == 0 else "away")
+            return SettlementResult("win", 1.0) if sel == actual else SettlementResult("loss", 0.0)
+        if quarter_market[2] == "totals" and line_value is not None:
+            q_total = int(q_home) + int(q_away)
+            lv = float(line_value)
+            margin = (q_total - lv) if sel == "over" else (lv - q_total)
+            return _settle_handicap_or_total(margin, lv)
 
     if mkt == "team_total_home":
         if line_value is None:

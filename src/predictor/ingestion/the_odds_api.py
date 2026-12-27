@@ -85,14 +85,26 @@ def ingest_odds_events(
                 is_bm = bk_key == "pinnacle"
                 for mkt in bk.get("markets", []):
                     mkey = str(mkt.get("key") or "").lower()
+                    period = None
+                    base_mkey = mkey
+                    for quarter in range(1, 5):
+                        suffix = f"_q{quarter}"
+                        if mkey.endswith(suffix):
+                            period = quarter
+                            base_mkey = mkey[: -len(suffix)]
+                            break
                     for out in mkt.get("outcomes", []):
                         price = out.get("price")
                         name = str(out.get("name") or "")
                         point = out.get("point")
                         if price is None or float(price) <= 1.0:
                             continue
-                        if mkey == "h2h":
-                            canon_mkt = "1x2" if sport_family == "football" else "moneyline"
+                        if base_mkey == "h2h":
+                            canon_mkt = (
+                                f"quarter_{period}_moneyline"
+                                if period is not None
+                                else ("1x2" if sport_family == "football" else "moneyline")
+                            )
                             if name == home_raw:
                                 sel = "home"
                             elif name == away_raw:
@@ -102,8 +114,8 @@ def ingest_odds_events(
                             else:
                                 continue
                             lv = None
-                        elif mkey == "totals":
-                            canon_mkt = "totals"
+                        elif base_mkey == "totals":
+                            canon_mkt = f"quarter_{period}_totals" if period is not None else "totals"
                             if name.lower().startswith("over"):
                                 sel = "over"
                             elif name.lower().startswith("under"):
@@ -111,8 +123,12 @@ def ingest_odds_events(
                             else:
                                 continue
                             lv = float(point) if point is not None else None
-                        elif mkey == "spreads":
-                            canon_mkt = "asian_handicap" if sport_family == "football" else "spread"
+                        elif base_mkey == "spreads":
+                            canon_mkt = (
+                                f"quarter_{period}_spread"
+                                if period is not None
+                                else ("asian_handicap" if sport_family == "football" else "spread")
+                            )
                             if name == home_raw:
                                 sel = "home"
                             elif name == away_raw:

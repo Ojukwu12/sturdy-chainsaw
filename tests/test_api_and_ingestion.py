@@ -75,14 +75,22 @@ class TestApiAndIngestion(unittest.TestCase):
 
     def test_football_and_basketball_parsers_are_idempotent(self) -> None:
         fd_csv = (
-            "Date,Time,HomeTeam,AwayTeam,FTHG,FTAG,PSCH,PSCD,PSCA,AvgCH,AvgCD,AvgCA,PC>2.5,PC<2.5,AHCh,PAHH,PAHA\n"
-            "18/08/2024,19:00,Mallorca,Real Madrid,1,1,6.50,4.20,1.55,6.20,4.10,1.57,1.88,2.02,1.0,1.95,1.95\n"
+            "Date,Time,HomeTeam,AwayTeam,FTHG,FTAG,HTHG,HTAG,HC,AC,PSCH,PSCD,PSCA,AvgCH,AvgCD,AvgCA,PC>2.5,PC<2.5,AHCh,PAHH,PAHA\n"
+            "18/08/2024,19:00,Mallorca,Real Madrid,1,1,0,1,4,7,6.50,4.20,1.55,6.20,4.10,1.57,1.88,2.02,1.0,1.95,1.95\n"
         )
         r1 = ingest_csv_text(self.db, league_code="ES1", season="2024-25", csv_text=fd_csv)
         r2 = ingest_csv_text(self.db, league_code="ES1", season="2024-25", csv_text=fd_csv)
         self.assertEqual(r1["matches_upserted"], 1)
         self.assertGreater(r1["odds_inserted"], 0)
         self.assertEqual(r2["odds_inserted"], 0)
+        imported_stats = self.db.fetchone(
+            "SELECT home_half_score, away_half_score, home_corners, away_corners "
+            "FROM matches WHERE league_code = 'ES1' ORDER BY kickoff_at LIMIT 1"
+        )
+        self.assertEqual(
+            tuple(imported_stats[k] for k in ("home_half_score", "away_half_score", "home_corners", "away_corners")),
+            (0, 1, 4, 7),
+        )
 
         fdo_payload = {
             "matches": [
@@ -94,7 +102,7 @@ class TestApiAndIngestion(unittest.TestCase):
                     "season": {"startDate": "2026-08-01"},
                     "homeTeam": {"name": "Real Madrid"},
                     "awayTeam": {"name": "Barcelona"},
-                    "score": {"fullTime": {"home": None, "away": None}},
+                    "score": {"fullTime": {"home": None, "away": None}, "halfTime": {"home": None, "away": None}},
                 }
             ]
         }
@@ -117,14 +125,21 @@ class TestApiAndIngestion(unittest.TestCase):
                                     {"name": "Draw", "price": 3.60},
                                     {"name": "Barcelona", "price": 3.90},
                                 ],
-                            }
+                            },
+                            {
+                                "key": "h2h_q1",
+                                "outcomes": [
+                                    {"name": "Real Madrid", "price": 1.95},
+                                    {"name": "Barcelona", "price": 3.90},
+                                ],
+                            },
                         ],
                     }
                 ],
             }
         ]
         oe = ingest_odds_events(self.db, league_code="ES1", sport_family="football", events=odds_events, snapshot_kind="forecast_time")
-        self.assertEqual(oe["odds_inserted"], 3)
+        self.assertEqual(oe["odds_inserted"], 5)
 
         bdl_payload = {
             "data": [
@@ -144,12 +159,17 @@ class TestApiAndIngestion(unittest.TestCase):
         self.assertEqual(ingest_games_payload(self.db, league_code="NBA", payload=bdl_payload)["matches_upserted"], 1)
 
         bball_csv = (
-            "date,season,home_team,away_team,home_score,away_score,went_to_ot,ml_home,ml_away,spread_line,spread_home_odds,spread_away_odds,total_line,over_odds,under_odds\n"
-            "2025-11-12,2025-26,Boston Celtics,Miami Heat,118,105,0,1.35,3.40,-7.5,1.91,1.91,220.5,1.90,1.92\n"
+            "date,season,home_team,away_team,home_score,away_score,went_to_ot,home_q1,away_q1,home_q2,away_q2,home_q3,away_q3,home_q4,away_q4,ml_home,ml_away,spread_line,spread_home_odds,spread_away_odds,total_line,over_odds,under_odds\n"
+            "2025-11-12,2025-26,Boston Celtics,Miami Heat,118,105,0,30,25,29,25,31,28,28,27,1.35,3.40,-7.5,1.91,1.91,220.5,1.90,1.92\n"
         )
         bc = ingest_basketball_csv_text(self.db, league_code="NBA", csv_text=bball_csv)
         self.assertEqual(bc["matches_upserted"], 1)
         self.assertEqual(bc["odds_inserted"], 6)
+        quarter_stats = self.db.fetchone(
+            "SELECT home_q1_score, away_q4_score, home_score_reg, away_score_reg "
+            "FROM matches WHERE league_code = 'NBA' AND home_q1_score IS NOT NULL"
+        )
+        self.assertEqual(tuple(quarter_stats.values()), (30, 27, 118, 105))
 
 
 if __name__ == "__main__":

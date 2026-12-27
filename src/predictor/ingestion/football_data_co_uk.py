@@ -193,7 +193,16 @@ def ingest_csv_text(
 
         match_params: list[tuple[Any, ...]] = []
         src_id_params: list[tuple[Any, ...]] = []
+        stat_params: list[tuple[Any, ...]] = []
         odds_params: list[tuple[Any, ...]] = []
+        stat_columns = (
+            "home_half_score",
+            "away_half_score",
+            "home_corners",
+            "away_corners",
+            "home_first_half_corners",
+            "away_first_half_corners",
+        )
         odds_specs: tuple[tuple[str, str, str, float | None, str, bool], ...] = (
             ("pinnacle", "1x2", "home", None, "PSCH", True),
             ("pinnacle", "1x2", "draw", None, "PSCD", True),
@@ -241,6 +250,17 @@ def ingest_csv_text(
             src_id_params.append((match_id, source_name, ext_id))
 
             row = item["row"]
+            stat_values = (
+                _to_int(row.get("HTHG")),
+                _to_int(row.get("HTAG")),
+                _to_int(row.get("HC")),
+                _to_int(row.get("AC")),
+                _to_int(row.get("1HHC") or row.get("FHHC")),
+                _to_int(row.get("1HAC") or row.get("FHAC")),
+            )
+            if any(value is not None for value in stat_values):
+                stat_params.append((*stat_values, match_id))
+
             close_ts = _norm_ts(db, ko - timedelta(minutes=1))
             for bk, mkt, sel, lv, col, is_bm in odds_specs:
                 odd_val = _to_float(row.get(col))
@@ -325,6 +345,16 @@ def ingest_csv_text(
                   updated_at = excluded.updated_at
             """
         cur.executemany(q_match, match_params)
+
+        if stat_params:
+            q_stats = (
+                f"UPDATE matches SET {', '.join(f'{column} = COALESCE(%s, {column})' for column in stat_columns)} "
+                "WHERE match_id = %s"
+                if db.is_postgres
+                else f"UPDATE matches SET {', '.join(f'{column} = COALESCE(?, {column})' for column in stat_columns)} "
+                "WHERE match_id = ?"
+            )
+            cur.executemany(q_stats, stat_params)
 
         # 4. Bulk insert source IDs
         q_src = (
