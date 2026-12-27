@@ -198,3 +198,80 @@ tr:last-child td { border-bottom: none; }
   font-size: 0.86rem;
   z-index: 50;
 }
+
+.recommendation-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+}
+.recommendation-card {
+  background: linear-gradient(145deg, var(--surface), var(--surface-2));
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px;
+}
+.recommendation-card.featured {
+  border-color: rgba(56, 189, 248, 0.65);
+  box-shadow: 0 10px 30px rgba(14, 165, 233, 0.08);
+}
+.recommendation-card-head,
+.recommendation-card-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.recommendation-card h3 {
+  margin: 10px 0 4px;
+  font-size: 1rem;
+}
+.recommendation-pick {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 14px 0;
+  padding: 12px;
+  background: rgba(8, 11, 16, 0.55);
+  border-radius: 8px;
+}
+.recommendation-pick strong {
+  font-size: 1.25rem;
+  color: var(--accent);
+}
+.recommendation-empty {
+  grid-column: 1 / -1;
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+  padding: 24px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.docs-hero {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 22px;
+  margin-bottom: 14px;
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.12), transparent 55%);
+}
+.docs-hero h2 { margin: 6px 0 4px; }
+.docs-hero p { margin: 0; }
+.docs-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 12px;
+}
+.docs-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 18px;
+}
+.docs-card h3 { margin: 8px 0 6px; }
+.docs-card p { margin: 0; color: var(--muted); font-size: 0.88rem; }
+.docs-number {
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 0.75rem;
+}

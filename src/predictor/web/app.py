@@ -124,6 +124,13 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
             return FileResponse(idx)
         return JSONResponse({"service": "multi-sport-predictor", "status": "ok"})
 
+    @app.get("/how-it-works")
+    def how_it_works():
+        idx = STATIC_DIR / "index.html"
+        if idx.exists():
+            return FileResponse(idx)
+        return JSONResponse({"service": "multi-sport-predictor", "status": "ok"})
+
     @app.post("/api/auth/login")
     def login(body: LoginRequest, response: Response) -> dict[str, Any]:
         if not verify_token_value(body.token):
@@ -240,6 +247,7 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
         league_code: str | None = None,
         match_id: str | None = None,
         market: str | None = None,
+        latest_only: bool = False,
         source_table: str = Query(default="forecasts", pattern="^(forecasts|backtest_forecasts)$"),
         limit: int = Query(default=150, ge=1, le=1000),
         _actor: str = Depends(require_auth),
@@ -247,6 +255,25 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
     ) -> list[dict[str, Any]]:
         where = ["1=1"]
         params: list[Any] = []
+        if latest_only:
+            if league_code:
+                where.append(
+                    "f.run_id = (SELECT run_id FROM "
+                    f"{source_table} lf "
+                    "WHERE lf.league_code = ? "
+                    "ORDER BY lf.generated_at DESC LIMIT 1)"
+                )
+                params.append(league_code)
+            else:
+                where.append(
+                    "f.run_id IN ("
+                    "SELECT lf.run_id FROM "
+                    f"{source_table} lf "
+                    "JOIN (SELECT league_code, MAX(generated_at) AS generated_at "
+                    f"FROM {source_table} GROUP BY league_code) latest "
+                    "ON latest.league_code = lf.league_code "
+                    "AND latest.generated_at = lf.generated_at)"
+                )
         if league_code:
             where.append("f.league_code = ?")
             params.append(league_code)
@@ -273,6 +300,75 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
         for r in rows:
             r["drivers_json"] = _parse_json_field(r.get("drivers_json"))
         return rows
+
+    @app.get("/api/recommendations")
+    def get_recommendations(
+        league_code: str | None = None,
+        limit: int = Query(default=4, ge=1, le=20),
+        _actor: str = Depends(require_auth),
+        database: Database = Depends(get_db),
+    ) -> list[dict[str, Any]]:
+        where = ["f.league_code = lr.league_code", "m.status = 'scheduled'", "m.kickoff_at > f.generated_at"]
+        params: list[Any] = []
+        if league_code:
+            where.append("f.league_code = ?")
+            params.append(league_code)
+
+        rows = database.fetchall(
+            f"""
+            SELECT f.*, ht.name AS home_team_name, at.name AS away_team_name,
+                   m.kickoff_at AS match_kickoff, lr.sport_family
+            FROM forecasts f
+            JOIN matches m ON m.match_id = f.match_id
+            JOIN league_registry lr ON lr.league_code = f.league_code
+            JOIN teams ht ON ht.team_id = m.home_team_id
+            JOIN teams at ON at.team_id = m.away_team_id
+            WHERE {' AND '.join(where)}
+              AND f.run_id IN (
+                SELECT lf.run_id
+                FROM forecasts lf
+                JOIN (
+                  SELECT league_code, MAX(generated_at) AS generated_at
+                  FROM forecasts
+                  GROUP BY league_code
+                ) latest
+                  ON latest.league_code = lf.league_code
+                 AND latest.generated_at = lf.generated_at
+              )
+            ORDER BY m.kickoff_at ASC, f.probability DESC
+            """,
+            params,
+        )
+
+        best_by_match: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            probability = float(row["probability"])
+            odds = row.get("odds_at_forecast")
+            edge = None
+            if odds is not None:
+                edge = probability * float(odds) - 1.0
+            candidate = dict(row)
+            candidate["edge"] = edge
+            candidate["drivers_json"] = _parse_json_field(candidate.get("drivers_json"))
+
+            current = best_by_match.get(row["match_id"])
+            if current is None:
+                best_by_match[row["match_id"]] = candidate
+                continue
+            candidate_score = (edge if edge is not None else probability - 0.5)
+            current_score = (current["edge"] if current["edge"] is not None else current["probability"] - 0.5)
+            if candidate_score > current_score:
+                best_by_match[row["match_id"]] = candidate
+
+        recommendations = sorted(
+            best_by_match.values(),
+            key=lambda item: (
+                -1 if item["edge"] is not None else 0,
+                -(item["edge"] if item["edge"] is not None else float(item["probability"])),
+                item["kickoff_at"],
+            ),
+        )
+        return recommendations[:limit]
 
     @app.get("/api/calibration")
     def get_calibration(

@@ -48,33 +48,56 @@
       </section>
 
       <nav class="tabs">
-        <button class="tab active" data-tab="matches">Matches &amp; Forecasts</button>
+        <button class="tab active" data-tab="recommended">Recommended</button>
+        <button class="tab" data-tab="matches">Matches &amp; Forecasts</button>
         <button class="tab" data-tab="controls">One-Click Controls</button>
         <button class="tab" data-tab="calibration">Calibration &amp; Scoring</button>
         <button class="tab" data-tab="audit">Audit &amp; Quota</button>
+        <button class="tab" data-tab="docs">How It Works</button>
       </nav>
 
       <div id="toast" class="toast hidden"></div>
 
-      <!-- TAB 1: MATCHES & FORECASTS -->
-      <section id="tab-matches" class="tab-panel active">
+      <!-- TAB 0: RECOMMENDATIONS -->
+      <section id="tab-recommended" class="tab-panel active">
         <div class="panel-header">
-          <h2>Upcoming &amp; Recent Forecasts</h2>
+          <div>
+            <h2>Recommended Today</h2>
+            <p class="muted small-text">Top model selections by upcoming match. At least 4 appear when enough forecasts are available.</p>
+          </div>
+          <button id="refresh-recommendations" class="btn small">Refresh</button>
+        </div>
+        <div id="recommendations-grid" class="recommendation-grid"></div>
+      </section>
+
+      <!-- TAB 1: MATCHES & FORECASTS -->
+      <section id="tab-matches" class="tab-panel">
+        <div class="panel-header">
+          <h2 id="forecast-panel-title">Upcoming &amp; Recent Forecasts</h2>
           <div class="row-gap">
             <select id="forecast-source">
               <option value="forecasts">Live Ledger</option>
               <option value="backtest_forecasts">Backtest Ledger</option>
             </select>
-            <select id="market-filter">
-              <option value="">All Markets</option>
-              <option value="1x2">1X2</option>
-              <option value="moneyline">Moneyline</option>
-              <option value="totals">Totals</option>
-              <option value="asian_handicap">Asian Handicap</option>
-              <option value="spread">Spread</option>
-              <option value="btts">BTTS</option>
-              <option value="double_chance">Double Chance</option>
+            <select id="market-filter" aria-label="Filter market"></select>
+            <select id="selection-filter" aria-label="Filter selection">
+              <option value="">All Selections</option>
             </select>
+            <select id="probability-filter" aria-label="Minimum probability">
+              <option value="">Any Probability</option>
+              <option value="0.55">55% or higher</option>
+              <option value="0.60">60% or higher</option>
+              <option value="0.65">65% or higher</option>
+              <option value="0.70">70% or higher</option>
+              <option value="0.80">80% or higher</option>
+            </select>
+            <select id="odds-filter" aria-label="Filter odds status">
+              <option value="">All Odds Status</option>
+              <option value="captured">Odds Captured</option>
+              <option value="missing_at_forecast">Odds Missing</option>
+              <option value="stale_snapshot">Odds Stale</option>
+            </select>
+            <input id="date-filter" type="date" aria-label="Filter kickoff date" />
             <button id="refresh-forecasts" class="btn small">Refresh</button>
           </div>
         </div>
@@ -215,6 +238,57 @@
               </table>
             </div>
           </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: HOW IT WORKS -->
+      <section id="tab-docs" class="tab-panel">
+        <div class="docs-hero">
+          <div class="eyebrow">MODEL GUIDE</div>
+          <h2>How Predictor Works</h2>
+          <p class="muted">A plain-language guide to forecasts, odds, calibration, and the safeguards protecting the data.</p>
+        </div>
+        <div class="docs-grid">
+          <article class="docs-card">
+            <span class="docs-number">01</span>
+            <h3>It forecasts probabilities</h3>
+            <p>The model estimates the likelihood of a result or market outcome. A 66% probability means roughly 66 successful outcomes per 100 equivalent situations; it is not a guaranteed result.</p>
+          </article>
+          <article class="docs-card">
+            <span class="docs-number">02</span>
+            <h3>Football uses Dixon-Coles</h3>
+            <p>Football matches are modeled with time-decayed team attack and defense ratings. The scoreline grid produces 1X2, totals, BTTS, handicaps, correct scores, and team totals.</p>
+          </article>
+          <article class="docs-card">
+            <span class="docs-number">03</span>
+            <h3>Basketball uses ratings + simulation</h3>
+            <p>NBA and basketball matches use offensive and defensive ratings, pace, home advantage, and thousands of seeded simulations, including overtime.</p>
+          </article>
+          <article class="docs-card">
+            <span class="docs-number">04</span>
+            <h3>Odds add market context</h3>
+            <p><strong>Captured</strong> means a valid pre-match odds snapshot was found. <strong>Missing</strong> means no matching snapshot was available. <strong>Stale</strong> means the snapshot is older than the configured limit. Closing odds are never used to create a live forecast.</p>
+          </article>
+          <article class="docs-card">
+            <span class="docs-number">05</span>
+            <h3>Recommended means model-ranked</h3>
+            <p>The recommendations section shows the strongest ranked selection for each upcoming match, limited to one selection per game. It may include no bet-worthy options if the model does not find an advantage.</p>
+          </article>
+          <article class="docs-card">
+            <span class="docs-number">06</span>
+            <h3>Calibration checks accuracy</h3>
+            <p>Probability bins compare predicted probabilities with realized hit rates. Brier, log loss, and CLV help evaluate whether forecasts are useful over a large enough sample.</p>
+          </article>
+          <article class="docs-card">
+            <span class="docs-number">07</span>
+            <h3>Anti-leakage is enforced</h3>
+            <p>The model trains only on information known before the forecast cutoff. It filters finished matches, team news, and odds by time to prevent future data from entering a forecast.</p>
+          </article>
+          <article class="docs-card">
+            <span class="docs-number">08</span>
+            <h3>Ledgers are append-only</h3>
+            <p>Live forecasts, backtests, audit entries, and team news are not edited or deleted. Re-running creates a new model run, while the interface defaults to the latest run.</p>
+          </article>
         </div>
       </section>
     </main>

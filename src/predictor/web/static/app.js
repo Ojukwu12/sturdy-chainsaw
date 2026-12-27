@@ -43,6 +43,9 @@
 
   function renderLeagueSelect() {
     const sel = $("#league-selector");
+    if ($("#sport-filter").value !== state.sportFilter) {
+      $("#sport-filter").value = state.sportFilter;
+    }
     const filtered = state.leagues.filter(
       (l) => !state.sportFilter || l.sport_family === state.sportFilter
     );
@@ -57,6 +60,42 @@
     }
     sel.value = state.selectedLeague;
     $("#action-league-label").textContent = state.selectedLeague || "—";
+    renderSportFilters();
+  }
+
+  function renderSportFilters() {
+    const league = state.leagues.find((l) => l.league_code === state.selectedLeague);
+    const sport = league ? league.sport_family : state.sportFilter;
+    const marketSelect = $("#market-filter");
+    const footballMarkets = [
+      ["", "All Football Markets"],
+      ["1x2", "1X2"],
+      ["double_chance", "Double Chance"],
+      ["btts", "Both Teams to Score"],
+      ["totals", "Totals"],
+      ["team_total_home", "Home Team Total"],
+      ["team_total_away", "Away Team Total"],
+      ["asian_handicap", "Asian Handicap"],
+      ["correct_score", "Correct Score"],
+      ["clean_sheet_home", "Home Clean Sheet"],
+      ["clean_sheet_away", "Away Clean Sheet"],
+    ];
+    const basketballMarkets = [
+      ["", "All Basketball Markets"],
+      ["moneyline", "Moneyline"],
+      ["spread", "Spread"],
+      ["totals", "Totals"],
+      ["team_total_home", "Home Team Total"],
+      ["team_total_away", "Away Team Total"],
+    ];
+    const markets = sport === "football" ? footballMarkets : basketballMarkets;
+    const current = marketSelect.value;
+    marketSelect.innerHTML = markets
+      .map(([value, label]) => `<option value="${value}">${label}</option>`)
+      .join("");
+    if (markets.some(([value]) => value === current)) marketSelect.value = current;
+    $("#forecast-panel-title").textContent =
+      sport === "football" ? "Football Forecasts" : sport === "basketball" ? "Basketball Forecasts" : "Upcoming & Recent Forecasts";
   }
 
   function renderLeaguesTable() {
@@ -110,19 +149,76 @@
     renderLeaguesTable();
   }
 
+  async function loadRecommendations() {
+    const params = new URLSearchParams({ limit: "8" });
+    if (state.selectedLeague) params.set("league_code", state.selectedLeague);
+    const rows = await api(`/api/recommendations?${params}`);
+    const grid = $("#recommendations-grid");
+    if (!rows.length) {
+      grid.innerHTML =
+        '<div class="recommendation-empty">No upcoming recommended forecasts yet. Sync fixtures and run a forecast.</div>';
+      return;
+    }
+    grid.innerHTML = rows
+      .slice(0, 4)
+      .map((r, index) => {
+        const line = r.line_value !== null && r.line_value !== undefined ? ` (${Number(r.line_value).toFixed(1)})` : "";
+        const probability = Number(r.probability) * 100;
+        const edge = r.edge === null || r.edge === undefined ? null : Number(r.edge) * 100;
+        const odds = r.odds_at_forecast ? `@${Number(r.odds_at_forecast).toFixed(2)}` : "Odds pending";
+        const kickoff = String(r.kickoff_at || r.match_kickoff).slice(0, 16).replace("T", " ");
+        return `
+          <article class="recommendation-card ${index === 0 ? "featured" : ""}">
+            <div class="recommendation-card-head">
+              <span class="pill">${kickoff} UTC</span>
+              <span class="badge ${r.price_status === "captured" ? "ok" : "muted"}">${r.price_status === "captured" ? "Odds live" : "Odds pending"}</span>
+            </div>
+            <h3>${r.home_team_name} vs ${r.away_team_name}</h3>
+            <div class="recommendation-pick">
+              <strong>${r.selection}${line}</strong>
+              <span class="mono">${probability.toFixed(1)}%</span>
+            </div>
+            <div class="recommendation-card-foot">
+              <span class="mono">${r.market}</span>
+              <span class="mono">${odds}</span>
+            </div>
+            ${edge !== null ? `<div class="muted small-text">Estimated edge ${edge >= 0 ? "+" : ""}${edge.toFixed(1)}%</div>` : ""}
+          </article>`;
+      })
+      .join("");
+  }
+
   async function loadForecasts() {
     const src = $("#forecast-source").value;
     const mkt = $("#market-filter").value;
-    const params = new URLSearchParams({ source_table: src, limit: "150" });
+    const params = new URLSearchParams({ source_table: src, limit: "300", latest_only: src === "forecasts" ? "true" : "false" });
     if (state.selectedLeague) params.set("league_code", state.selectedLeague);
     if (mkt) params.set("market", mkt);
     const rows = await api(`/api/forecasts?${params}`);
+    const selection = $("#selection-filter").value;
+    const minProbability = Number($("#probability-filter").value || 0);
+    const oddsStatus = $("#odds-filter").value;
+    const dateValue = $("#date-filter").value;
+    const filtered = rows.filter((r) => {
+      if (selection && String(r.selection).toLowerCase() !== selection.toLowerCase()) return false;
+      if (Number(r.probability) < minProbability) return false;
+      if (oddsStatus && r.price_status !== oddsStatus) return false;
+      if (dateValue && !String(r.kickoff_at).startsWith(dateValue)) return false;
+      return true;
+    });
+    const selections = Array.from(new Set(rows.map((r) => r.selection).filter(Boolean))).sort();
+    const selectionSelect = $("#selection-filter");
+    const selectionValue = selectionSelect.value;
+    selectionSelect.innerHTML =
+      '<option value="">All Selections</option>' +
+      selections.map((value) => `<option value="${value}">${value}</option>`).join("");
+    if (selections.includes(selectionValue)) selectionSelect.value = selectionValue;
     const tbody = $("#forecasts-table tbody");
-    if (!rows.length) {
+    if (!filtered.length) {
       tbody.innerHTML = '<tr><td colspan="7" class="muted">No forecasts logged yet for this selection.</td></tr>';
       return;
     }
-    tbody.innerHTML = rows
+    tbody.innerHTML = filtered
       .map((r) => {
         const line = r.line_value !== null && r.line_value !== undefined ? ` (${r.line_value})` : "";
         const statusClass =
@@ -231,6 +327,7 @@
       });
       await loadOverview();
       await loadForecasts();
+      await loadRecommendations();
     } catch (err) {
       $("#login-error").textContent = err.message;
       $("#login-error").classList.remove("hidden");
@@ -246,6 +343,7 @@
     state.sportFilter = e.target.value;
     renderLeagueSelect();
     loadForecasts().catch(() => {});
+    loadRecommendations().catch(() => {});
   });
 
   $("#league-selector").addEventListener("change", (e) => {
@@ -253,6 +351,7 @@
     $("#action-league-label").textContent = state.selectedLeague;
     loadForecasts().catch(() => {});
     loadCalibration().catch(() => {});
+    loadRecommendations().catch(() => {});
   });
 
   $$(".tab").forEach((tab) => {
@@ -261,6 +360,7 @@
       $$(".tab-panel").forEach((p) => p.classList.remove("active"));
       tab.classList.add("active");
       $(`#tab-${tab.dataset.tab}`).classList.add("active");
+      if (tab.dataset.tab === "recommended") loadRecommendations().catch(() => {});
       if (tab.dataset.tab === "matches") loadForecasts().catch(() => {});
       if (tab.dataset.tab === "calibration") loadCalibration().catch(() => {});
       if (tab.dataset.tab === "audit") loadAudit().catch(() => {});
@@ -268,8 +368,13 @@
   });
 
   $("#refresh-forecasts").addEventListener("click", () => loadForecasts().catch((e) => toast(e.message, true)));
+  $("#refresh-recommendations").addEventListener("click", () => loadRecommendations().catch((e) => toast(e.message, true)));
   $("#forecast-source").addEventListener("change", () => loadForecasts().catch(() => {}));
   $("#market-filter").addEventListener("change", () => loadForecasts().catch(() => {}));
+  $("#selection-filter").addEventListener("change", () => loadForecasts().catch(() => {}));
+  $("#probability-filter").addEventListener("change", () => loadForecasts().catch(() => {}));
+  $("#odds-filter").addEventListener("change", () => loadForecasts().catch(() => {}));
+  $("#date-filter").addEventListener("change", () => loadForecasts().catch(() => {}));
   $("#refresh-cal").addEventListener("click", () => loadCalibration().catch((e) => toast(e.message, true)));
   $("#cal-source").addEventListener("change", () => loadCalibration().catch(() => {}));
   $("#refresh-audit").addEventListener("click", () => loadAudit().catch((e) => toast(e.message, true)));
@@ -296,7 +401,12 @@
   $("#btn-fetch-odds").addEventListener("click", () =>
     runWithBusy("#btn-fetch-odds", "Fetching odds snapshot...", async () => {
       const res = await api("/api/actions/fetch-odds", { method: "POST", body: JSON.stringify({ league_code: state.selectedLeague }) });
-      setOutput(res); toast("Odds snapshot captured"); await loadOverview();
+      setOutput({
+        ...res,
+        next_step: "Odds synced. Re-run the forecast now so each forecast uses the new odds snapshot.",
+      });
+      toast("Odds synced — re-run the forecast to refresh displayed odds");
+      await loadOverview();
     })
   );
   $("#btn-sync-fixtures").addEventListener("click", () =>
@@ -314,7 +424,7 @@
   $("#btn-run-pipeline").addEventListener("click", () =>
     runWithBusy("#btn-run-pipeline", `Running forecast & scoring for ${state.selectedLeague}...`, async () => {
       const res = await api("/api/actions/run-pipeline", { method: "POST", body: JSON.stringify({ league_code: state.selectedLeague }) });
-      setOutput(res); toast("Forecast & scoring completed"); await loadOverview(); await loadForecasts();
+      setOutput(res); toast("Forecast & scoring completed"); await loadOverview(); await loadForecasts(); await loadRecommendations();
     })
   );
   $("#btn-run-backtest").addEventListener("click", () =>
@@ -358,5 +468,12 @@
   });
 
   // Auto-resume session if cookie already set
-  loadOverview().then(loadForecasts).catch(() => showLogin());
+  loadOverview().then(async () => {
+    await loadRecommendations();
+    await loadForecasts();
+    if (window.location.pathname === "/how-it-works") {
+      $$(".tab").forEach((tab) => tab.classList.toggle("active", tab.dataset.tab === "docs"));
+      $$(".tab-panel").forEach((panel) => panel.classList.toggle("active", panel.id === "tab-docs"));
+    }
+  }).catch(() => showLogin());
 })();
