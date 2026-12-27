@@ -1,4 +1,8 @@
-"""football-data.co.uk historical CSV adapter (results + closing benchmark odds)."""
+"""football-data.co.uk historical CSV adapter (results + closing benchmark odds).
+
+Uses bulk executemany batch writes (~6 SQL round-trips per season instead of ~9,500)
+so syncing 7 seasons over remote Neon Postgres finishes in seconds inside Vercel limits.
+"""
 
 from __future__ import annotations
 
@@ -10,13 +14,8 @@ from typing import Any
 import httpx
 
 from ..db import Database
-from .base import (
-    finish_ingestion_run,
-    insert_odds_snapshot,
-    resolve_or_create_team,
-    start_ingestion_run,
-    upsert_match,
-)
+from ..ids import canonical_team_id, deterministic_match_id, ensure_utc, utcnow
+from .base import finish_ingestion_run, start_ingestion_run
 
 SOURCE_NAME = "football_data_co_uk"
 BASE_URL = "https://www.football-data.co.uk/mmz4281"
@@ -35,9 +34,8 @@ def season_to_fd_code(season: str) -> str:
 
 
 def recent_completed_seasons(n_seasons: int, reference_dt: datetime | None = None) -> list[str]:
-    """Return the n most recent football seasons (e.g. ['2019-20', ..., '2025-26'])."""
+    """Return the n most recent football seasons (e.g. ['2020-21', ..., '2026-27'])."""
     ref = reference_dt or datetime.now(timezone.utc)
-    # European seasons roll over in July/August
     end_year = ref.year if ref.month >= 7 else ref.year - 1
     seasons: list[str] = []
     for y in range(end_year - n_seasons + 1, end_year + 1):
@@ -80,6 +78,12 @@ def _to_int(val: str | None) -> int | None:
     return int(round(f)) if f is not None else None
 
 
+def _norm_ts(db: Database, dt: datetime | None) -> Any:
+    if dt is None:
+        return None
+    return ensure_utc(dt) if db.is_postgres else ensure_utc(dt).isoformat().replace("+00:00", "Z")
+
+
 def ingest_csv_text(
     db: Database,
     *,
@@ -88,95 +92,174 @@ def ingest_csv_text(
     csv_text: str,
     source_name: str = SOURCE_NAME,
 ) -> dict[str, int]:
-    """Parse and idempotently ingest a football-data.co.uk CSV string."""
-    # Strip UTF-8 BOM if present
+    """Parse and idempotently bulk-ingest a football-data.co.uk CSV string."""
     cleaned_text = csv_text.lstrip("\ufeff")
     reader = csv.DictReader(io.StringIO(cleaned_text))
-    matches_upserted = 0
-    odds_inserted = 0
+    parsed_rows: list[dict[str, Any]] = []
+    raw_teams: set[str] = set()
     skipped = 0
 
+    for row in reader:
+        home_raw = (row.get("HomeTeam") or "").strip()
+        away_raw = (row.get("AwayTeam") or "").strip()
+        date_raw = (row.get("Date") or "").strip()
+        if not home_raw or not away_raw or not date_raw:
+            skipped += 1
+            continue
+        ko = _parse_dt(date_raw, row.get("Time"))
+        home_score = _to_int(row.get("FTHG"))
+        away_score = _to_int(row.get("FTAG"))
+        status = "finished" if (home_score is not None and away_score is not None) else "scheduled"
+        fin_at = ko + timedelta(minutes=120) if status == "finished" else None
+        raw_teams.add(home_raw)
+        raw_teams.add(away_raw)
+        parsed_rows.append(
+            {
+                "row": row,
+                "home_raw": home_raw,
+                "away_raw": away_raw,
+                "date_raw": date_raw,
+                "ko": ko,
+                "home_score": home_score,
+                "away_score": away_score,
+                "status": status,
+                "fin_at": fin_at,
+                "ext_id": f"{season}:{date_raw}:{home_raw}:{away_raw}",
+            }
+        )
+
+    if not parsed_rows:
+        return {"matches_upserted": 0, "odds_inserted": 0, "skipped": skipped}
+
+    now = utcnow()
+    now_param = _norm_ts(db, now)
+
     with db.connect() as conn:
-        for row in reader:
-            home_raw = (row.get("HomeTeam") or "").strip()
-            away_raw = (row.get("AwayTeam") or "").strip()
-            date_raw = (row.get("Date") or "").strip()
-            if not home_raw or not away_raw or not date_raw:
-                skipped += 1
+        # 1. Resolve/create all teams & aliases in bulk
+        alias_rows = db.fetchall(
+            "SELECT raw_alias, canonical_team_id FROM team_aliases WHERE league_code = ? AND source_name = ?",
+            (league_code, source_name),
+            conn=conn,
+        )
+        alias_map = {str(r["raw_alias"]): str(r["canonical_team_id"]) for r in alias_rows}
+
+        team_rows = db.fetchall(
+            "SELECT team_id FROM teams WHERE league_code = ?",
+            (league_code,),
+            conn=conn,
+        )
+        existing_teams = {str(r["team_id"]) for r in team_rows}
+
+        new_teams: list[tuple[Any, ...]] = []
+        new_aliases: list[tuple[Any, ...]] = []
+        for raw_name in sorted(raw_teams):
+            if raw_name in alias_map:
                 continue
-            ko = _parse_dt(date_raw, row.get("Time"))
-            home_score = _to_int(row.get("FTHG"))
-            away_score = _to_int(row.get("FTAG"))
-            status = "finished" if (home_score is not None and away_score is not None) else "scheduled"
-            fin_at = ko + timedelta(minutes=120) if status == "finished" else None
-            # For historical CSV loads, result_ingested_at equals finished_at so as_of backtests work accurately
-            res_ing_at = fin_at
+            tid = canonical_team_id(league_code, raw_name)
+            if tid not in existing_teams:
+                new_teams.append((tid, league_code, raw_name, raw_name[:24], True if db.is_postgres else 1))
+                existing_teams.add(tid)
+            new_aliases.append((league_code, tid, source_name, raw_name))
+            alias_map[raw_name] = tid
 
-            home_id = resolve_or_create_team(
-                db, league_code=league_code, source_name=source_name, raw_name=home_raw, conn=conn
+        cur = conn.cursor()
+        if new_teams:
+            q_team = (
+                "INSERT INTO teams (team_id, league_code, name, short_name, is_active) "
+                "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (team_id) DO NOTHING"
+                if db.is_postgres
+                else "INSERT OR IGNORE INTO teams (team_id, league_code, name, short_name, is_active) "
+                "VALUES (?, ?, ?, ?, ?)"
             )
-            away_id = resolve_or_create_team(
-                db, league_code=league_code, source_name=source_name, raw_name=away_raw, conn=conn
-            )
-            ext_id = f"{season}:{date_raw}:{home_raw}:{away_raw}"
-            match_id = upsert_match(
-                db,
-                league_code=league_code,
-                season=season,
-                home_team_id=home_id,
-                away_team_id=away_id,
-                kickoff_at=ko,
-                status=status,
-                source_name=source_name,
-                external_match_id=ext_id,
-                home_score=home_score,
-                away_score=away_score,
-                home_score_reg=home_score,
-                away_score_reg=away_score,
-                went_to_ot=False,
-                finished_at=fin_at,
-                result_ingested_at=res_ing_at,
-                conn=conn,
-            )
-            matches_upserted += 1
+            cur.executemany(q_team, new_teams)
 
-            # Closing benchmark snapshots strictly tagged snapshot_kind='closing'
-            close_ts = ko - timedelta(minutes=1)
-            odds_specs: list[tuple[str, str, str, float | None, str, bool]] = [
-                # Pinnacle closing 1X2 (primary benchmark)
-                ("pinnacle", "1x2", "home", None, "PSCH", True),
-                ("pinnacle", "1x2", "draw", None, "PSCD", True),
-                ("pinnacle", "1x2", "away", None, "PSCA", True),
-                # Market average closing 1X2 (fallback benchmark)
-                ("market_avg", "1x2", "home", None, "AvgCH", False),
-                ("market_avg", "1x2", "draw", None, "AvgCD", False),
-                ("market_avg", "1x2", "away", None, "AvgCA", False),
-                # Totals 2.5 closing
-                ("pinnacle", "totals", "over", 2.5, "PC>2.5", True),
-                ("pinnacle", "totals", "under", 2.5, "PC<2.5", True),
-                ("market_avg", "totals", "over", 2.5, "AvgC>2.5", False),
-                ("market_avg", "totals", "under", 2.5, "AvgC<2.5", False),
-            ]
+        if new_aliases:
+            q_alias = (
+                "INSERT INTO team_aliases (league_code, canonical_team_id, source_name, raw_alias) "
+                "VALUES (%s, %s, %s, %s) ON CONFLICT (league_code, source_name, raw_alias) DO NOTHING"
+                if db.is_postgres
+                else "INSERT OR IGNORE INTO team_aliases (league_code, canonical_team_id, source_name, raw_alias) "
+                "VALUES (?, ?, ?, ?)"
+            )
+            cur.executemany(q_alias, new_aliases)
+
+        # 2. Resolve existing match_source_ids in bulk
+        src_rows = db.fetchall(
+            "SELECT external_match_id, match_id FROM match_source_ids WHERE source_name = ?",
+            (source_name,),
+            conn=conn,
+        )
+        src_map = {str(r["external_match_id"]): str(r["match_id"]) for r in src_rows}
+
+        match_params: list[tuple[Any, ...]] = []
+        src_id_params: list[tuple[Any, ...]] = []
+        odds_params: list[tuple[Any, ...]] = []
+        odds_specs: tuple[tuple[str, str, str, float | None, str, bool], ...] = (
+            ("pinnacle", "1x2", "home", None, "PSCH", True),
+            ("pinnacle", "1x2", "draw", None, "PSCD", True),
+            ("pinnacle", "1x2", "away", None, "PSCA", True),
+            ("market_avg", "1x2", "home", None, "AvgCH", False),
+            ("market_avg", "1x2", "draw", None, "AvgCD", False),
+            ("market_avg", "1x2", "away", None, "AvgCA", False),
+            ("pinnacle", "totals", "over", 2.5, "PC>2.5", True),
+            ("pinnacle", "totals", "under", 2.5, "PC<2.5", True),
+            ("market_avg", "totals", "over", 2.5, "AvgC>2.5", False),
+            ("market_avg", "totals", "under", 2.5, "AvgC<2.5", False),
+        )
+
+        for item in parsed_rows:
+            home_id = alias_map[item["home_raw"]]
+            away_id = alias_map[item["away_raw"]]
+            ko: datetime = item["ko"]
+            fin_at: datetime | None = item["fin_at"]
+            ext_id: str = item["ext_id"]
+            match_id = src_map.get(ext_id) or deterministic_match_id(
+                league_code, season, home_id, away_id, ko
+            )
+            src_map[ext_id] = match_id
+
+            match_params.append(
+                (
+                    match_id,
+                    league_code,
+                    season,
+                    None,
+                    home_id,
+                    away_id,
+                    _norm_ts(db, ko),
+                    _norm_ts(db, fin_at),
+                    _norm_ts(db, fin_at),
+                    item["status"],
+                    item["home_score"],
+                    item["away_score"],
+                    item["home_score"],
+                    item["away_score"],
+                    False if db.is_postgres else 0,
+                    now_param,
+                )
+            )
+            src_id_params.append((match_id, source_name, ext_id))
+
+            row = item["row"]
+            close_ts = _norm_ts(db, ko - timedelta(minutes=1))
             for bk, mkt, sel, lv, col, is_bm in odds_specs:
                 odd_val = _to_float(row.get(col))
                 if odd_val and odd_val > 1.0:
-                    if insert_odds_snapshot(
-                        db,
-                        match_id=match_id,
-                        source_name=source_name,
-                        bookmaker=bk,
-                        snapshot_kind="closing",
-                        captured_at=close_ts,
-                        market=mkt,
-                        selection=sel,
-                        line_value=lv,
-                        decimal_odds=odd_val,
-                        is_benchmark=is_bm,
-                        conn=conn,
-                    ):
-                        odds_inserted += 1
+                    odds_params.append(
+                        (
+                            match_id,
+                            source_name,
+                            bk,
+                            "closing",
+                            close_ts,
+                            mkt,
+                            sel,
+                            lv,
+                            round(odd_val, 4),
+                            is_bm if db.is_postgres else (1 if is_bm else 0),
+                        )
+                    )
 
-            # Closing Asian Handicap line (dynamic line from AHCh)
             ah_line = _to_float(row.get("AHCh"))
             if ah_line is not None:
                 for bk, h_col, a_col, is_bm in (
@@ -185,61 +268,113 @@ def ingest_csv_text(
                 ):
                     h_odd = _to_float(row.get(h_col))
                     a_odd = _to_float(row.get(a_col))
+                    bm_val = is_bm if db.is_postgres else (1 if is_bm else 0)
                     if h_odd and h_odd > 1.0:
-                        if insert_odds_snapshot(
-                            db,
-                            match_id=match_id,
-                            source_name=source_name,
-                            bookmaker=bk,
-                            snapshot_kind="closing",
-                            captured_at=close_ts,
-                            market="asian_handicap",
-                            selection="home",
-                            line_value=ah_line,
-                            decimal_odds=h_odd,
-                            is_benchmark=is_bm,
-                            conn=conn,
-                        ):
-                            odds_inserted += 1
+                        odds_params.append(
+                            (match_id, source_name, bk, "closing", close_ts, "asian_handicap", "home", round(ah_line, 2), round(h_odd, 4), bm_val)
+                        )
                     if a_odd and a_odd > 1.0:
-                        if insert_odds_snapshot(
-                            db,
-                            match_id=match_id,
-                            source_name=source_name,
-                            bookmaker=bk,
-                            snapshot_kind="closing",
-                            captured_at=close_ts,
-                            market="asian_handicap",
-                            selection="away",
-                            line_value=-ah_line,
-                            decimal_odds=a_odd,
-                            is_benchmark=is_bm,
-                            conn=conn,
-                        ):
-                            odds_inserted += 1
+                        odds_params.append(
+                            (match_id, source_name, bk, "closing", close_ts, "asian_handicap", "away", round(-ah_line, 2), round(a_odd, 4), bm_val)
+                        )
 
-            # Opening snapshots (for diagnostics only; never substituted for missing forecast-time)
-            open_ts = ko - timedelta(hours=48)
-            for bk, col, sel in (("pinnacle", "PSH", "home"), ("pinnacle", "PSD", "draw"), ("pinnacle", "PSA", "away")):
+            open_ts = _norm_ts(db, ko - timedelta(hours=48))
+            bm_false = False if db.is_postgres else 0
+            for col, sel in (("PSH", "home"), ("PSD", "draw"), ("PSA", "away")):
                 odd_val = _to_float(row.get(col))
                 if odd_val and odd_val > 1.0:
-                    if insert_odds_snapshot(
-                        db,
-                        match_id=match_id,
-                        source_name=source_name,
-                        bookmaker=bk,
-                        snapshot_kind="opening",
-                        captured_at=open_ts,
-                        market="1x2",
-                        selection=sel,
-                        line_value=None,
-                        decimal_odds=odd_val,
-                        is_benchmark=False,
-                        conn=conn,
-                    ):
-                        odds_inserted += 1
+                    odds_params.append(
+                        (match_id, source_name, "pinnacle", "opening", open_ts, "1x2", sel, None, round(odd_val, 4), bm_false)
+                    )
 
-    return {"matches_upserted": matches_upserted, "odds_inserted": odds_inserted, "skipped": skipped}
+        # 3. Bulk upsert matches
+        if db.is_postgres:
+            q_match = """
+                INSERT INTO matches (
+                  match_id, league_code, season, matchday, home_team_id, away_team_id,
+                  kickoff_at, finished_at, result_ingested_at, status,
+                  home_score, away_score, home_score_reg, away_score_reg, went_to_ot, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (match_id) DO UPDATE SET
+                  kickoff_at = EXCLUDED.kickoff_at,
+                  finished_at = COALESCE(EXCLUDED.finished_at, matches.finished_at),
+                  result_ingested_at = COALESCE(EXCLUDED.result_ingested_at, matches.result_ingested_at),
+                  status = EXCLUDED.status,
+                  home_score = COALESCE(EXCLUDED.home_score, matches.home_score),
+                  away_score = COALESCE(EXCLUDED.away_score, matches.away_score),
+                  home_score_reg = COALESCE(EXCLUDED.home_score_reg, matches.home_score_reg),
+                  away_score_reg = COALESCE(EXCLUDED.away_score_reg, matches.away_score_reg),
+                  updated_at = EXCLUDED.updated_at
+            """
+        else:
+            q_match = """
+                INSERT INTO matches (
+                  match_id, league_code, season, matchday, home_team_id, away_team_id,
+                  kickoff_at, finished_at, result_ingested_at, status,
+                  home_score, away_score, home_score_reg, away_score_reg, went_to_ot, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (match_id) DO UPDATE SET
+                  kickoff_at = excluded.kickoff_at,
+                  finished_at = COALESCE(excluded.finished_at, matches.finished_at),
+                  result_ingested_at = COALESCE(excluded.result_ingested_at, matches.result_ingested_at),
+                  status = excluded.status,
+                  home_score = COALESCE(excluded.home_score, matches.home_score),
+                  away_score = COALESCE(excluded.away_score, matches.away_score),
+                  home_score_reg = COALESCE(excluded.home_score_reg, matches.home_score_reg),
+                  away_score_reg = COALESCE(excluded.away_score_reg, matches.away_score_reg),
+                  updated_at = excluded.updated_at
+            """
+        cur.executemany(q_match, match_params)
+
+        # 4. Bulk insert source IDs
+        q_src = (
+            "INSERT INTO match_source_ids (match_id, source_name, external_match_id) "
+            "VALUES (%s, %s, %s) ON CONFLICT (source_name, external_match_id) DO NOTHING"
+            if db.is_postgres
+            else "INSERT OR IGNORE INTO match_source_ids (match_id, source_name, external_match_id) "
+            "VALUES (?, ?, ?)"
+        )
+        cur.executemany(q_src, src_id_params)
+
+        # 5. Bulk insert odds snapshots and compute exact delta count
+        odds_inserted = 0
+        if odds_params:
+            before_row = db.fetchone(
+                "SELECT COUNT(*) AS n FROM odds_snapshots WHERE source_name = ?",
+                (source_name,),
+                conn=conn,
+            )
+            before_n = int(before_row["n"]) if before_row else 0
+            q_odds = (
+                """
+                INSERT INTO odds_snapshots (
+                  match_id, source_name, bookmaker, snapshot_kind, captured_at,
+                  market, selection, line_value, decimal_odds, is_benchmark
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT DO NOTHING
+                """
+                if db.is_postgres
+                else """
+                INSERT OR IGNORE INTO odds_snapshots (
+                  match_id, source_name, bookmaker, snapshot_kind, captured_at,
+                  market, selection, line_value, decimal_odds, is_benchmark
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """
+            )
+            cur.executemany(q_odds, odds_params)
+            after_row = db.fetchone(
+                "SELECT COUNT(*) AS n FROM odds_snapshots WHERE source_name = ?",
+                (source_name,),
+                conn=conn,
+            )
+            after_n = int(after_row["n"]) if after_row else before_n
+            odds_inserted = max(0, after_n - before_n)
+
+    return {
+        "matches_upserted": len(match_params),
+        "odds_inserted": odds_inserted,
+        "skipped": skipped,
+    }
 
 
 def fetch_and_ingest_seasons(
@@ -250,7 +385,7 @@ def fetch_and_ingest_seasons(
     seasons: list[str],
     timeout_s: float = 20.0,
 ) -> dict[str, Any]:
-    """Download football-data.co.uk CSVs for the requested seasons and ingest idempotently."""
+    """Download football-data.co.uk CSVs for the requested seasons and bulk-ingest idempotently."""
     ingestion_id = start_ingestion_run(
         db,
         source_name=SOURCE_NAME,

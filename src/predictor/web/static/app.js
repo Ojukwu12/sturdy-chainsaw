@@ -274,42 +274,55 @@
   $("#cal-source").addEventListener("change", () => loadCalibration().catch(() => {}));
   $("#refresh-audit").addEventListener("click", () => loadAudit().catch((e) => toast(e.message, true)));
 
-  $("#btn-preview-odds").addEventListener("click", async () => {
+  async function runWithBusy(btnSelector, busyMsg, fn) {
+    const btn = $(btnSelector);
+    if (btn) btn.disabled = true;
+    setOutput(busyMsg);
     try {
+      await fn();
+    } catch (e) {
+      setOutput(`ERROR: ${e.message}`);
+      toast(e.message, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  $("#btn-preview-odds").addEventListener("click", () =>
+    runWithBusy("#btn-preview-odds", "Checking credit cost...", async () => {
       setOutput(await api(`/api/odds/preview?league_code=${state.selectedLeague}`));
-    } catch (e) { setOutput(e.message); toast(e.message, true); }
-  });
-  $("#btn-fetch-odds").addEventListener("click", async () => {
-    try {
+    })
+  );
+  $("#btn-fetch-odds").addEventListener("click", () =>
+    runWithBusy("#btn-fetch-odds", "Fetching odds snapshot...", async () => {
       const res = await api("/api/actions/fetch-odds", { method: "POST", body: JSON.stringify({ league_code: state.selectedLeague }) });
       setOutput(res); toast("Odds snapshot captured"); await loadOverview();
-    } catch (e) { setOutput(e.message); toast(e.message, true); }
-  });
-  $("#btn-sync-fixtures").addEventListener("click", async () => {
-    try {
+    })
+  );
+  $("#btn-sync-fixtures").addEventListener("click", () =>
+    runWithBusy("#btn-sync-fixtures", `Syncing live fixtures for ${state.selectedLeague}...`, async () => {
       const res = await api("/api/actions/sync-fixtures", { method: "POST", body: JSON.stringify({ league_code: state.selectedLeague }) });
       setOutput(res); toast("Fixtures synced"); await loadOverview();
-    } catch (e) { setOutput(e.message); toast(e.message, true); }
-  });
-  $("#btn-sync-history").addEventListener("click", async () => {
-    try {
+    })
+  );
+  $("#btn-sync-history").addEventListener("click", () =>
+    runWithBusy("#btn-sync-history", `Bulk-syncing 7 seasons for ${state.selectedLeague}...`, async () => {
       const res = await api("/api/actions/sync-history", { method: "POST", body: JSON.stringify({ league_code: state.selectedLeague, n_seasons: 7 }) });
-      setOutput(res); toast("History synced"); await loadOverview();
-    } catch (e) { setOutput(e.message); toast(e.message, true); }
-  });
-  $("#btn-run-pipeline").addEventListener("click", async () => {
-    try {
+      setOutput(res); toast(`History synced: ${res.matches_upserted} matches`); await loadOverview();
+    })
+  );
+  $("#btn-run-pipeline").addEventListener("click", () =>
+    runWithBusy("#btn-run-pipeline", `Running forecast & scoring for ${state.selectedLeague}...`, async () => {
       const res = await api("/api/actions/run-pipeline", { method: "POST", body: JSON.stringify({ league_code: state.selectedLeague }) });
       setOutput(res); toast("Forecast & scoring completed"); await loadOverview(); await loadForecasts();
-    } catch (e) { setOutput(e.message); toast(e.message, true); }
-  });
-  $("#btn-run-backtest").addEventListener("click", async () => {
-    try {
-      setOutput("Running walk-forward backtest...");
+    })
+  );
+  $("#btn-run-backtest").addEventListener("click", () =>
+    runWithBusy("#btn-run-backtest", `Running walk-forward backtest for ${state.selectedLeague}...`, async () => {
       const res = await api("/api/actions/backtest", { method: "POST", body: JSON.stringify({ league_code: state.selectedLeague, run_kind: "backtest" }) });
       setOutput(res); toast("Backtest completed"); await loadOverview();
-    } catch (e) { setOutput(e.message); toast(e.message, true); }
-  });
+    })
+  );
 
   $("#news-form").addEventListener("submit", async (e) => {
     e.preventDefault();
