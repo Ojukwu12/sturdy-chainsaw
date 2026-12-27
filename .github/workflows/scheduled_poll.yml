@@ -1,0 +1,40 @@
+name: Scheduled Pre-Match Poll & Forecast
+
+on:
+  schedule:
+    # Conservative schedule to protect free-tier Odds API quota (edit as needed)
+    - cron: "0 9,15,21 * * *"
+  workflow_dispatch:
+    inputs:
+      league_code:
+        description: "League code to sync (e.g. ES1, NBA)"
+        required: true
+        default: "ES1"
+      fetch_odds:
+        description: "Fetch Odds API snapshot (costs credits)"
+        type: boolean
+        default: false
+
+jobs:
+  sync_and_forecast:
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      THE_ODDS_API_KEY: ${{ secrets.THE_ODDS_API_KEY }}
+      FOOTBALL_DATA_ORG_TOKEN: ${{ secrets.FOOTBALL_DATA_ORG_TOKEN }}
+      BALLDONTLIE_API_KEY: ${{ secrets.BALLDONTLIE_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[postgres]"
+      - name: Run fixture sync, optional odds snapshot, forecast & score
+        run: |
+          LEAGUE="${{ github.event.inputs.league_code || 'ES1' }}"
+          predictor sync-fixtures "$LEAGUE"
+          if [ "${{ github.event.inputs.fetch_odds }}" = "true" ]; then
+            predictor fetch-odds "$LEAGUE"
+          fi
+          predictor forecast "$LEAGUE"
+          predictor score --league "$LEAGUE"

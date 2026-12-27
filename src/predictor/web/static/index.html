@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Predictor — Pre-Match Forecasting Console</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="login-view" class="login-screen">
+    <div class="login-card">
+      <div class="eyebrow">PRIVATE FORECASTING PLATFORM</div>
+      <h1>Predictor Console</h1>
+      <p class="muted">Enter your access token to view calibrated pre-match forecasts, reliability bands, and live ingestion controls.</p>
+      <form id="login-form">
+        <input id="token-input" type="password" placeholder="APP_ACCESS_TOKEN" autocomplete="current-password" required />
+        <button type="submit" class="btn primary full">Unlock Console</button>
+      </form>
+      <p id="login-error" class="error-text hidden"></p>
+    </div>
+  </div>
+
+  <div id="app-view" class="hidden">
+    <header class="topbar">
+      <div class="brand">
+        <span class="dot"></span>
+        <strong>Predictor</strong>
+        <span id="config-hash-pill" class="pill mono">cfg: —</span>
+      </div>
+      <div class="topbar-controls">
+        <select id="sport-filter" aria-label="Filter by sport">
+          <option value="">All Sports</option>
+          <option value="football">Football</option>
+          <option value="basketball">Basketball</option>
+        </select>
+        <select id="league-selector" aria-label="Select league"></select>
+        <span id="quota-pill" class="pill">Odds credits: —</span>
+        <button id="logout-btn" class="btn ghost small">Lock</button>
+      </div>
+    </header>
+
+    <main class="container">
+      <section class="stats-grid">
+        <div class="stat-card"><span class="stat-label">Matches</span><strong id="stat-matches">0</strong></div>
+        <div class="stat-card"><span class="stat-label">Live Forecasts</span><strong id="stat-live">0</strong></div>
+        <div class="stat-card"><span class="stat-label">Backtest Rows</span><strong id="stat-bt">0</strong></div>
+        <div class="stat-card"><span class="stat-label">Scored Live</span><strong id="stat-scored">0</strong></div>
+      </section>
+
+      <nav class="tabs">
+        <button class="tab active" data-tab="matches">Matches &amp; Forecasts</button>
+        <button class="tab" data-tab="controls">One-Click Controls</button>
+        <button class="tab" data-tab="calibration">Calibration &amp; Scoring</button>
+        <button class="tab" data-tab="audit">Audit &amp; Quota</button>
+      </nav>
+
+      <div id="toast" class="toast hidden"></div>
+
+      <!-- TAB 1: MATCHES & FORECASTS -->
+      <section id="tab-matches" class="tab-panel active">
+        <div class="panel-header">
+          <h2>Upcoming &amp; Recent Forecasts</h2>
+          <div class="row-gap">
+            <select id="forecast-source">
+              <option value="forecasts">Live Ledger</option>
+              <option value="backtest_forecasts">Backtest Ledger</option>
+            </select>
+            <select id="market-filter">
+              <option value="">All Markets</option>
+              <option value="1x2">1X2</option>
+              <option value="moneyline">Moneyline</option>
+              <option value="totals">Totals</option>
+              <option value="asian_handicap">Asian Handicap</option>
+              <option value="spread">Spread</option>
+              <option value="btts">BTTS</option>
+              <option value="double_chance">Double Chance</option>
+            </select>
+            <button id="refresh-forecasts" class="btn small">Refresh</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table id="forecasts-table">
+            <thead>
+              <tr>
+                <th>Kickoff (UTC)</th>
+                <th>Match</th>
+                <th>Market</th>
+                <th>Selection</th>
+                <th>Prob / E[R]</th>
+                <th>Price Status</th>
+                <th>Drivers</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- TAB 2: ONE-CLICK CONTROLS -->
+      <section id="tab-controls" class="tab-panel">
+        <div class="two-col">
+          <div class="card">
+            <h3>League Registry (Forward-Only Toggles)</h3>
+            <div class="table-wrap">
+              <table id="leagues-table">
+                <thead>
+                  <tr><th>Code</th><th>League</th><th>Sport</th><th>Refit</th><th>Status</th><th></th></tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Live Actions for <span id="action-league-label" class="mono">ES1</span></h3>
+            <p class="muted small-text">Every action is logged append-only to <code>audit_log</code>. Odds fetches preview free-tier credit cost before calling The Odds API.</p>
+            <div class="action-grid">
+              <button id="btn-preview-odds" class="btn">Preview Odds Credit Cost</button>
+              <button id="btn-fetch-odds" class="btn primary">Fetch Odds Snapshot</button>
+              <button id="btn-sync-fixtures" class="btn">Sync Live Fixtures</button>
+              <button id="btn-sync-history" class="btn">Sync Football History (7 Seasons)</button>
+              <button id="btn-run-pipeline" class="btn primary">Run Forecast &amp; Score</button>
+              <button id="btn-run-backtest" class="btn">Run Walk-Forward Backtest</button>
+            </div>
+            <pre id="action-output" class="output-box">Ready.</pre>
+          </div>
+        </div>
+
+        <div class="two-col mt">
+          <div class="card">
+            <h3>Manual Team News (Append-Only)</h3>
+            <form id="news-form" class="form-stack">
+              <input name="match_id" placeholder="Match ID" required />
+              <input name="team_id" placeholder="Canonical Team ID" required />
+              <div class="row-gap">
+                <select name="event_type">
+                  <option value="lineup">lineup</option>
+                  <option value="injury">injury</option>
+                  <option value="suspension">suspension</option>
+                  <option value="rest">rest</option>
+                  <option value="travel">travel</option>
+                </select>
+                <input name="effective_at" placeholder="2026-12-28T18:00:00Z" required />
+              </div>
+              <div class="row-gap">
+                <label>Atk × <input name="attack_mult" type="number" step="0.01" min="0.5" max="1.5" value="1.00" /></label>
+                <label>Def × <input name="defense_mult" type="number" step="0.01" min="0.5" max="1.5" value="1.00" /></label>
+                <label>Pace × <input name="pace_mult" type="number" step="0.01" min="0.7" max="1.3" value="1.00" /></label>
+              </div>
+              <input name="notes" placeholder="Notes (e.g. starting striker ruled out)" />
+              <button type="submit" class="btn primary">Log Team News Event</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <h3>Import Basketball CSV</h3>
+            <p class="muted small-text">Columns: <code>date,season,home_team,away_team,home_score,away_score[,went_to_ot,ml_home,ml_away,spread_line,...]</code></p>
+            <form id="csv-form" class="form-stack">
+              <select name="league_code">
+                <option value="NBA">NBA</option>
+                <option value="CBA">CBA</option>
+              </select>
+              <textarea name="csv_text" rows="5" placeholder="Paste CSV content here..."></textarea>
+              <button type="submit" class="btn">Import CSV</button>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: CALIBRATION & SCORING -->
+      <section id="tab-calibration" class="tab-panel">
+        <div class="panel-header">
+          <h2>Calibration &amp; Proper Scoring Rules</h2>
+          <div class="row-gap">
+            <select id="cal-source">
+              <option value="forecasts">Live Scored</option>
+              <option value="backtest_forecasts">Backtest Scored</option>
+            </select>
+            <button id="refresh-cal" class="btn small">Refresh</button>
+          </div>
+        </div>
+        <div id="cal-summary" class="stats-grid mb"></div>
+        <div class="table-wrap">
+          <table id="cal-table">
+            <thead>
+              <tr><th>Probability Bin</th><th>Samples (n)</th><th>Pred Mean</th><th>Hit Rate</th><th>Gap (Hit − Pred)</th><th>Band Gate</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- TAB 4: AUDIT & QUOTA -->
+      <section id="tab-audit" class="tab-panel">
+        <div class="panel-header">
+          <h2>Append-Only Audit Log &amp; Quota History</h2>
+          <button id="refresh-audit" class="btn small">Refresh</button>
+        </div>
+        <div class="two-col">
+          <div class="card">
+            <h3>Audit Log</h3>
+            <div class="table-wrap">
+              <table id="audit-table">
+                <thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>League</th><th>Details</th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card">
+            <h3>API Quota Log</h3>
+            <div class="table-wrap">
+              <table id="quota-table">
+                <thead><tr><th>Time</th><th>League</th><th>Est</th><th>Used</th><th>Remaining</th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

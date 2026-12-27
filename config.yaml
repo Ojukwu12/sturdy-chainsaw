@@ -1,0 +1,187 @@
+# Frozen governance & modeling configuration
+# Any edit changes config_hash and is treated as a new experiment.
+schema_version: "2.0"
+
+governance:
+  min_sample_for_edge_claim: 1000
+  min_calibration_band_n: 50
+  calibration_bin_edges: [0.00, 0.10, 0.20, 0.30, 0.40, 0.50, 0.55, 0.60, 0.65, 0.70, 0.80, 0.90, 1.00]
+  max_snapshot_age_min: 180
+  scoring_version: "v2.0"
+  holdout_requires_override: true
+
+clv:
+  # clv_odds_ratio = (odds_at_forecast / closing_odds)
+  # clv_fair_edge = (odds_at_forecast * fair_prob_closing) - 1.0
+  primary_benchmark: "pinnacle"
+  fallback_benchmark: "market_avg"
+
+team_news:
+  # Quantitative adjustment is opt-in and bounded to prevent manual overreaction.
+  use_team_news_adjustments: true
+  min_multiplier: 0.70
+  max_multiplier: 1.35
+
+sports:
+  football:
+    plugin: "football_dixon_coles"
+    vig_method_primary: "power"
+    vig_methods_diagnostic: ["proportional", "shin"]
+    match_duration_buffer_min: 180
+    news_cutoff_min: 60
+    min_team_matches: 5
+    grid_max_goals: 12
+    decay_half_life_days: 180.0
+    l2_regularization: 0.015
+    rho_bounds: [-0.25, 0.25]
+    promoted_team_prior_matches: 6
+    promoted_team_attack_prior: -0.20
+    promoted_team_defense_prior: 0.20
+    # Markets derived from the single scoreline grid
+    markets:
+      - "1x2"
+      - "double_chance"
+      - "btts"
+      - "totals"
+      - "team_total_home"
+      - "team_total_away"
+      - "asian_handicap"
+      - "correct_score"
+      - "clean_sheet_home"
+      - "clean_sheet_away"
+    total_lines: [0.5, 1.5, 2.0, 2.25, 2.5, 2.75, 3.0, 3.5, 4.5]
+    team_total_lines: [0.5, 1.5, 2.5]
+    ah_lines: [-2.0, -1.5, -1.25, -1.0, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    correct_score_cap: 5
+
+  basketball:
+    plugin: "basketball_rating_sim"
+    vig_method_primary: "shin"
+    vig_methods_diagnostic: ["power", "proportional"]
+    match_duration_buffer_min: 240
+    news_cutoff_min: 45
+    min_team_matches: 5
+    mc_simulations: 5000
+    decay_half_life_days: 90.0
+    l2_regularization: 0.05
+    league_avg_pace: 99.5
+    league_avg_ortg: 114.5
+    score_std_dev: 11.8
+    pace_std_dev: 4.5
+    ot_minutes: 5.0
+    reg_minutes: 48.0
+    home_court_points: 2.6
+    markets:
+      - "moneyline"
+      - "spread"
+      - "totals"
+      - "team_total_home"
+      - "team_total_away"
+    spread_offsets: [-8.5, -6.5, -5.0, -4.5, -3.5, -2.5, -1.5, 0.0, 1.5, 2.5, 3.5, 4.5, 5.0, 6.5, 8.5]
+    total_offsets: [-6.0, -3.5, -1.5, 0.0, 1.5, 3.5, 6.0]
+
+# Backtest windows (capped at 7 completed seasons; most recent completed season = holdout)
+backtest:
+  max_seasons: 7
+  warmup_seasons: 2
+  holdout_seasons: 1
+  football_default_leagues: ["ES1"]
+  basketball_default_leagues: ["NBA"]
+  refit_modes:
+    football: "matchday"
+    basketball: "rolling_days"
+    basketball_step: 7
+
+# Pre-seeded league registry defaults (all disabled initially except toggled forward-only via UI/CLI)
+leagues:
+  - league_code: "ES1"
+    name: "La Liga"
+    sport_family: "football"
+    model_plugin: "football_dixon_coles"
+    refit_mode: "matchday"
+    refit_step: 1
+    news_cutoff_min: 60
+    enabled: false
+    external_codes:
+      football_data_co_uk: "SP1"
+      football_data_org: "PD"
+      the_odds_api: "soccer_spain_la_liga"
+  - league_code: "E0"
+    name: "Premier League"
+    sport_family: "football"
+    model_plugin: "football_dixon_coles"
+    refit_mode: "matchday"
+    refit_step: 1
+    news_cutoff_min: 60
+    enabled: false
+    external_codes:
+      football_data_co_uk: "E0"
+      football_data_org: "PL"
+      the_odds_api: "soccer_epl"
+  - league_code: "D1"
+    name: "Bundesliga"
+    sport_family: "football"
+    model_plugin: "football_dixon_coles"
+    refit_mode: "matchday"
+    refit_step: 1
+    news_cutoff_min: 60
+    enabled: false
+    external_codes:
+      football_data_co_uk: "D1"
+      football_data_org: "BL1"
+      the_odds_api: "soccer_germany_bundesliga"
+  - league_code: "I1"
+    name: "Serie A"
+    sport_family: "football"
+    model_plugin: "football_dixon_coles"
+    refit_mode: "matchday"
+    refit_step: 1
+    news_cutoff_min: 60
+    enabled: false
+    external_codes:
+      football_data_co_uk: "I1"
+      football_data_org: "SA"
+      the_odds_api: "soccer_italy_serie_a"
+  - league_code: "F1"
+    name: "Ligue 1"
+    sport_family: "football"
+    model_plugin: "football_dixon_coles"
+    refit_mode: "matchday"
+    refit_step: 1
+    news_cutoff_min: 60
+    enabled: false
+    external_codes:
+      football_data_co_uk: "F1"
+      football_data_org: "FL1"
+      the_odds_api: "soccer_france_ligue_one"
+  - league_code: "NBA"
+    name: "NBA"
+    sport_family: "basketball"
+    model_plugin: "basketball_rating_sim"
+    refit_mode: "rolling_days"
+    refit_step: 7
+    news_cutoff_min: 45
+    enabled: false
+    external_codes:
+      balldontlie: "NBA"
+      the_odds_api: "basketball_nba"
+  - league_code: "CBA"
+    name: "Chinese Basketball Association"
+    sport_family: "basketball"
+    model_plugin: "basketball_rating_sim"
+    refit_mode: "rolling_days"
+    refit_step: 7
+    news_cutoff_min: 45
+    enabled: false
+    external_codes:
+      the_odds_api: "basketball_china_cba"
+
+# The Odds API free-tier credit guardrails
+odds_api:
+  base_url: "https://api.the-odds-api.com/v4"
+  default_regions: "eu,us"
+  default_markets:
+    football: "h2h,spreads,totals"
+    basketball: "h2h,spreads,totals"
+  monthly_credit_budget: 500
+  min_remaining_warning: 50

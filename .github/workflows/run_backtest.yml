@@ -1,0 +1,49 @@
+name: Walk-Forward Backtest / Holdout
+
+on:
+  workflow_dispatch:
+    inputs:
+      league_code:
+        description: "League code (ES1, E0, D1, I1, F1, NBA, CBA)"
+        required: true
+        default: "ES1"
+      mode:
+        description: "backtest or holdout"
+        type: choice
+        options: ["backtest", "holdout"]
+        default: "backtest"
+      use_team_news:
+        description: "Apply logged team news multipliers"
+        type: boolean
+        default: false
+      override_holdout:
+        description: "Allow re-running an already evaluated holdout"
+        type: boolean
+        default: false
+
+jobs:
+  run_evaluation:
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[postgres]"
+      - name: Execute evaluation
+        run: |
+          if [ "${{ github.event.inputs.mode }}" = "holdout" ]; then
+            if [ "${{ github.event.inputs.override_holdout }}" = "true" ]; then
+              predictor holdout "${{ github.event.inputs.league_code }}" --override --actor "gh-actions"
+            else
+              predictor holdout "${{ github.event.inputs.league_code }}" --actor "gh-actions"
+            fi
+          else
+            if [ "${{ github.event.inputs.use_team_news }}" = "true" ]; then
+              predictor backtest "${{ github.event.inputs.league_code }}" --use-team-news
+            else
+              predictor backtest "${{ github.event.inputs.league_code }}"
+            fi
+          fi
