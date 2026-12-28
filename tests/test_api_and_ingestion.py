@@ -6,6 +6,7 @@ import asyncio
 import os
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 import httpx
 
@@ -72,6 +73,25 @@ class TestApiAndIngestion(unittest.TestCase):
         prev = self.client.get("/api/odds/preview?league_code=NBA", headers=self.headers).json()
         self.assertEqual(prev["sport_key"], "basketball_nba")
         self.assertGreater(prev["estimated_credits"], 0)
+
+    def test_forecast_date_filter_is_applied_in_database_before_limit(self) -> None:
+        with patch.object(self.db, "fetchall", wraps=self.db.fetchall) as fetchall:
+            response = self.client.get(
+                "/api/forecasts?league_code=ES1&kickoff_date=2024-08-15&limit=37",
+                headers=self.headers,
+            )
+
+        self.assertEqual(response.status_code, 200)
+        call = fetchall.call_args
+        if call is None:
+            self.fail("forecast query was not executed")
+        query, params = call.args
+        self.assertIn("f.kickoff_at >= ?", query)
+        self.assertIn("f.kickoff_at < ?", query)
+        self.assertLess(query.index("f.kickoff_at < ?"), query.index("LIMIT ?"))
+        self.assertEqual(params[1], datetime(2024, 8, 15, tzinfo=timezone.utc))
+        self.assertEqual(params[2], datetime(2024, 8, 16, tzinfo=timezone.utc))
+        self.assertEqual(params[-1], 37)
 
     def test_football_and_basketball_parsers_are_idempotent(self) -> None:
         fd_csv = (

@@ -226,19 +226,19 @@
   async function loadForecasts() {
     const src = $("#forecast-source").value;
     const mkt = $("#market-filter").value;
-    const params = new URLSearchParams({ source_table: src, limit: "300", latest_only: src === "forecasts" ? "true" : "false" });
+    const params = new URLSearchParams({ source_table: src, limit: "1000", latest_only: src === "forecasts" ? "true" : "false" });
     if (state.selectedLeague) params.set("league_code", state.selectedLeague);
     if (mkt) params.set("market", mkt);
+    const dateValue = $("#date-filter").value;
+    if (dateValue) params.set("kickoff_date", dateValue);
     const rows = await api(`/api/forecasts?${params}`);
     const selection = $("#selection-filter").value;
     const minProbability = Number($("#probability-filter").value || 0);
     const oddsStatus = $("#odds-filter").value;
-    const dateValue = $("#date-filter").value;
     const filtered = rows.filter((r) => {
       if (selection && String(r.selection).toLowerCase() !== selection.toLowerCase()) return false;
       if (Number(r.probability) < minProbability) return false;
       if (oddsStatus && r.price_status !== oddsStatus) return false;
-      if (dateValue && !String(r.kickoff_at).startsWith(dateValue)) return false;
       return true;
     });
     const selections = Array.from(new Set(rows.map((r) => r.selection).filter(Boolean))).sort();
@@ -250,7 +250,7 @@
     if (selections.includes(selectionValue)) selectionSelect.value = selectionValue;
     const tbody = $("#forecasts-table tbody");
     if (!filtered.length) {
-      tbody.innerHTML = '<tr><td colspan="7" class="muted">No forecasts logged yet for this selection.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="7" class="muted">No forecasts match the selected filters.</td></tr>';
       return;
     }
     tbody.innerHTML = filtered
@@ -477,13 +477,6 @@
       setOutput(res); toast("Forecast & scoring completed"); await loadOverview(); await loadForecasts(); await loadRecommendations();
     })
   );
-  $("#btn-run-backtest").addEventListener("click", () =>
-    runWithBusy("#btn-run-backtest", `Running walk-forward backtest for ${state.selectedLeague}...`, async () => {
-      const res = await api("/api/actions/backtest", { method: "POST", body: JSON.stringify({ league_code: state.selectedLeague, run_kind: "backtest" }) });
-      setOutput(res); toast("Backtest completed"); await loadOverview();
-    })
-  );
-
   $("#news-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);

@@ -100,7 +100,7 @@
               <option value="missing_at_forecast">Odds Missing</option>
               <option value="stale_snapshot">Odds Stale</option>
             </select>
-            <input id="date-filter" type="date" aria-label="Filter kickoff date" />
+            <input id="date-filter" type="date" aria-label="Filter kickoff date (UTC)" />
             <button id="refresh-forecasts" class="btn small">Refresh</button>
           </div>
         </div>
@@ -139,14 +139,14 @@
 
           <div class="card">
             <h3>Live Actions for <span id="action-league-label" class="mono">ES1</span></h3>
-            <p class="muted small-text">Every action is logged append-only to <code>audit_log</code>. Odds fetches preview free-tier credit cost before calling The Odds API.</p>
+            <p class="muted small-text">Every action is logged append-only to <code>audit_log</code>. Odds fetches preview free-tier credit cost before calling The Odds API. Historical backtests run in GitHub Actions to avoid Vercel request timeouts; choose the league and mode there.</p>
             <div class="action-grid">
               <button id="btn-preview-odds" class="btn">Preview Odds Credit Cost</button>
               <button id="btn-fetch-odds" class="btn primary">Fetch Odds Snapshot</button>
               <button id="btn-sync-fixtures" class="btn">Sync Live Fixtures</button>
               <button id="btn-sync-history" class="btn">Sync Football History (7 Seasons)</button>
               <button id="btn-run-pipeline" class="btn primary">Run Forecast &amp; Score</button>
-              <button id="btn-run-backtest" class="btn">Run Walk-Forward Backtest</button>
+              <a id="btn-run-backtest" class="btn" href="https://github.com/Ojukwu12/sturdy-chainsaw/actions/workflows/run_backtest.yml" target="_blank" rel="noopener noreferrer">Run Backtest in GitHub Actions</a>
             </div>
             <pre id="action-output" class="output-box">Ready.</pre>
           </div>

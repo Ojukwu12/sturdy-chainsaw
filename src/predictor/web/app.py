@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from datetime import datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -407,6 +407,7 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
         league_code: str | None = None,
         match_id: str | None = None,
         market: str | None = None,
+        kickoff_date: date | None = None,
         latest_only: bool = False,
         source_table: str = Query(default="forecasts", pattern="^(forecasts|backtest_forecasts)$"),
         limit: int = Query(default=150, ge=1, le=1000),
@@ -443,6 +444,11 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
         if market:
             where.append("f.market = ?")
             params.append(market)
+        if kickoff_date:
+            day_start = datetime.combine(kickoff_date, datetime.min.time(), tzinfo=timezone.utc)
+            day_end = day_start + timedelta(days=1)
+            where.append("f.kickoff_at >= ? AND f.kickoff_at < ?")
+            params.extend((day_start, day_end))
         params.append(limit)
         rows = database.fetchall(
             f"""
