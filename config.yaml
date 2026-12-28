@@ -17,10 +17,11 @@ clv:
   fallback_benchmark: "market_avg"
 
 recommendations:
+  top_picks_per_market: 3
   longshot_max_probability: 0.20
   longshot_min_odds: 5.0
   longshot_min_edge: 0.05
-  max_longshots: 4
+  max_longshots_per_market: 3
 
 team_news:
   # Quantitative adjustment is opt-in and bounded to prevent manual overreaction.

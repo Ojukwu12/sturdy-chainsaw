@@ -42,7 +42,9 @@ NBA fixture sync is intentionally limited to a recent/upcoming window for the fr
 
 GitHub Actions requires the `DATABASE_URL` repository secret and fails before installing or running jobs if it is missing. Local runs still default to SQLite when `DATABASE_URL` is unset.
 
-Recommendation cards retain expected net return as the displayed edge, but rank priced picks by the Kelly fraction derived from their stored outcome distribution. Calibration reports include the market log-loss benchmark; edge-claim eligibility also requires at least the configured minimum number of scored forecasts and CLV-bearing matches, plus a match-clustered 95% normal confidence interval for mean CLV ratio whose lower bound exceeds 1.
+In the Recommended view, standard market picks are ranked by predicted probability; qualifying Hail Mary picks are screened for positive expected edge and ranked by Kelly fraction derived from their stored outcome distribution. Calibration reports include the market log-loss benchmark; edge-claim eligibility also requires at least the configured minimum number of scored forecasts and CLV-bearing matches, plus a match-clustered 95% normal confidence interval for mean CLV ratio whose lower bound exceeds 1.
+
+The Recommended view displays the three highest-probability selections in each market for the selected league, plus up to three Hail Mary picks per market when they pass the low-probability, minimum-odds, and positive-edge screen.
 
 ---
 

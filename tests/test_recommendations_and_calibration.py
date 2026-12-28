@@ -9,7 +9,7 @@ from typing import Any, Sequence
 from predictor.config import load_config
 from predictor.db import Database
 from predictor.scoring.engine import compute_calibration_summary, log_loss_component
-from predictor.web.app import _kelly_fraction, _recommendation_edge
+from predictor.web.app import _build_recommendations, _kelly_fraction, _recommendation_edge
 
 
 class RowsDatabase(Database):
@@ -53,6 +53,51 @@ class TestRecommendationRanking(unittest.TestCase):
         edge = _recommendation_edge(row, 2.0)
         assert edge is not None
         self.assertAlmostEqual(edge, 0.05)
+
+    def test_recommendations_include_top_three_and_hail_marys_per_market(self) -> None:
+        config = load_config(Path(__file__).resolve().parents[1] / "config.yaml")
+        rows: list[dict[str, Any]] = []
+        market_probabilities = {
+            "asian_handicap": (0.72, 0.68, 0.62, 0.18, 0.16, 0.14, 0.12),
+            "spread": (0.76, 0.66, 0.60, 0.19, 0.17, 0.15, 0.13),
+        }
+        for market, probabilities in market_probabilities.items():
+            for index, probability in enumerate(probabilities):
+                rows.append(
+                    {
+                        "forecast_id": f"{market}-{index}",
+                        "league_code": "NBA",
+                        "market": market,
+                        "match_id": f"match-{market}-{index}",
+                        "selection": "home",
+                        "probability": probability,
+                        "odds_at_forecast": 10.0 if probability <= 0.20 else 1.8,
+                        "kickoff_at": f"2026-12-{index + 1:02d}T18:00:00Z",
+                        "price_status": "captured",
+                    }
+                )
+
+        recommendations = _build_recommendations(
+            rows,
+            config.raw["recommendations"],
+            limit=200,
+        )
+
+        self.assertEqual(len(recommendations), 12)
+        self.assertEqual(len({item["forecast_id"] for item in recommendations}), 12)
+        for market in market_probabilities:
+            market_picks = [item for item in recommendations if item["market"] == market]
+            model_picks = [
+                item for item in market_picks if item["recommendation_type"] == "model_pick"
+            ]
+            hail_marys = [
+                item for item in market_picks if item["recommendation_type"] == "longshot"
+            ]
+            self.assertEqual([item["probability"] for item in model_picks], sorted(
+                market_probabilities[market][:3], reverse=True
+            ))
+            self.assertEqual(len(hail_marys), 3)
+            self.assertTrue(all(item["probability"] <= 0.20 for item in hail_marys))
 
 
 class TestCalibrationSummary(unittest.TestCase):

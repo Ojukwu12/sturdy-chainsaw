@@ -177,7 +177,7 @@
   }
 
   async function loadRecommendations(advance = false) {
-    const params = new URLSearchParams({ limit: "12" });
+    const params = new URLSearchParams({ limit: "200" });
     if (state.selectedLeague) params.set("league_code", state.selectedLeague);
     const rows = await api(`/api/recommendations?${params}`);
     state.recommendations = rows;
@@ -206,7 +206,7 @@
           <article class="recommendation-card ${index === 0 ? "featured" : ""}">
             <div class="recommendation-card-head">
               <span class="pill">${kickoff} UTC</span>
-              <span class="badge ${longshot ? "warn" : r.price_status === "captured" ? "ok" : "muted"}">${longshot ? "Longshot · value screened" : r.price_status === "captured" ? "Odds live" : "Odds pending"}</span>
+              <span class="badge ${longshot ? "warn" : r.price_status === "captured" ? "ok" : "muted"}">${longshot ? "Hail Mary · value screened" : r.price_status === "captured" ? "Model pick · odds live" : "Model pick · odds pending"}</span>
             </div>
             <h3>${r.home_team_name} vs ${r.away_team_name}</h3>
             <div class="recommendation-pick">

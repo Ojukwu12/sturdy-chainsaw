@@ -181,6 +181,77 @@ def _recommendation_rank_key(item: dict[str, Any]) -> tuple[bool, float, float, 
     )
 
 
+def _recommendation_confidence_key(item: dict[str, Any]) -> tuple[float, str, str, str]:
+    return (
+        -float(item["probability"]),
+        str(item.get("kickoff_at") or item.get("match_kickoff") or ""),
+        str(item["match_id"]),
+        str(item["selection"]),
+    )
+
+
+def _build_recommendations(
+    rows: list[dict[str, Any]],
+    recommendations_cfg: dict[str, Any],
+    *,
+    limit: int,
+) -> list[dict[str, Any]]:
+    top_picks_per_market = max(0, int(recommendations_cfg["top_picks_per_market"]))
+    max_longshots_per_market = max(0, int(recommendations_cfg["max_longshots_per_market"]))
+    longshot_max_probability = float(recommendations_cfg["longshot_max_probability"])
+    longshot_min_odds = float(recommendations_cfg["longshot_min_odds"])
+    longshot_min_edge = float(recommendations_cfg["longshot_min_edge"])
+
+    candidates_by_market: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    longshots_by_market: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
+    for row in rows:
+        odds = row.get("odds_at_forecast")
+        candidate = dict(row)
+        candidate["edge"] = _recommendation_edge(row, float(odds)) if odds is not None else None
+        candidate["_rank_score"] = _kelly_fraction(row, float(odds)) if odds is not None else None
+        candidate["drivers_json"] = _parse_json_field(candidate.get("drivers_json"))
+
+        market_key = (str(row["league_code"]), str(row["market"]))
+        candidates_by_market.setdefault(market_key, []).append(candidate)
+
+        probability = float(row["probability"])
+        if (
+            odds is None
+            or probability > longshot_max_probability
+            or float(odds) < longshot_min_odds
+        ):
+            continue
+        edge = _recommendation_edge(row, float(odds))
+        if edge is None or edge < longshot_min_edge:
+            continue
+        longshot = dict(candidate)
+        longshot["recommendation_type"] = "longshot"
+        longshots_by_market.setdefault(market_key, {})[str(row["forecast_id"])] = longshot
+
+    recommendations: list[dict[str, Any]] = []
+    market_keys = sorted(set(candidates_by_market) | set(longshots_by_market))
+    for market_key in market_keys:
+        top_picks = sorted(
+            candidates_by_market.get(market_key, []),
+            key=_recommendation_confidence_key,
+        )[:top_picks_per_market]
+        longshots = sorted(
+            longshots_by_market.get(market_key, {}).values(),
+            key=_recommendation_rank_key,
+        )[:max_longshots_per_market]
+        longshot_ids = {str(item["forecast_id"]) for item in longshots}
+
+        for item in top_picks:
+            if str(item["forecast_id"]) not in longshot_ids:
+                item["recommendation_type"] = "model_pick"
+                recommendations.append(item)
+        recommendations.extend(longshots)
+
+    for item in recommendations:
+        item.pop("_rank_score", None)
+    return recommendations[:limit]
+
+
 def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> FastAPI:
     app = FastAPI(title="Multi-Sport Pre-Match Predictor", version="0.2.0")
     app_cfg = cfg or load_config()
@@ -393,7 +464,7 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
     @app.get("/api/recommendations")
     def get_recommendations(
         league_code: str | None = None,
-        limit: int = Query(default=4, ge=1, le=20),
+        limit: int = Query(default=200, ge=1, le=200),
         _actor: str = Depends(require_auth),
         database: Database = Depends(get_db),
         config: AppConfig = Depends(get_cfg),
@@ -430,61 +501,11 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
             params,
         )
 
-        recommendations_cfg = config.raw["recommendations"]
-        longshot_max_probability = float(recommendations_cfg["longshot_max_probability"])
-        longshot_min_odds = float(recommendations_cfg["longshot_min_odds"])
-        longshot_min_edge = float(recommendations_cfg["longshot_min_edge"])
-        max_longshots = max(0, min(int(recommendations_cfg["max_longshots"]), limit))
-
-        best_by_match: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            probability = float(row["probability"])
-            odds = row.get("odds_at_forecast")
-            edge = _recommendation_edge(row, float(odds)) if odds is not None else None
-            candidate = dict(row)
-            candidate["edge"] = edge
-            candidate["_rank_score"] = (
-                _kelly_fraction(row, float(odds)) if odds is not None else None
-            )
-            candidate["drivers_json"] = _parse_json_field(candidate.get("drivers_json"))
-
-            current = best_by_match.get(row["match_id"])
-            if current is None or _recommendation_rank_key(candidate) < _recommendation_rank_key(current):
-                best_by_match[row["match_id"]] = candidate
-
-        standard_picks = sorted(best_by_match.values(), key=_recommendation_rank_key)
-        longshots_by_id: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            odds = row.get("odds_at_forecast")
-            probability = float(row["probability"])
-            if (
-                odds is None
-                or probability > longshot_max_probability
-                or float(odds) < longshot_min_odds
-            ):
-                continue
-            edge = _recommendation_edge(row, float(odds))
-            if edge is None or edge < longshot_min_edge:
-                continue
-            candidate = dict(row)
-            candidate["edge"] = edge
-            candidate["_rank_score"] = _kelly_fraction(row, float(odds))
-            candidate["recommendation_type"] = "longshot"
-            candidate["drivers_json"] = _parse_json_field(candidate.get("drivers_json"))
-            longshots_by_id[str(candidate["forecast_id"])] = candidate
-        longshots = sorted(longshots_by_id.values(), key=_recommendation_rank_key)[:max_longshots]
-
-        longshot_matches = {item["match_id"] for item in longshots}
-        standard_picks = [
-            item for item in standard_picks if item["match_id"] not in longshot_matches
-        ]
-        standard_picks = standard_picks[: max(0, limit - len(longshots))]
-        for item in standard_picks:
-            item["recommendation_type"] = "model_pick"
-        recommendations = standard_picks + longshots
-        for item in recommendations:
-            item.pop("_rank_score", None)
-        return recommendations
+        return _build_recommendations(
+            rows,
+            config.raw["recommendations"],
+            limit=limit,
+        )
 
     @app.get("/api/calibration")
     def get_calibration(

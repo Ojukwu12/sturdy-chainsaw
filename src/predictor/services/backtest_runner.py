@@ -21,11 +21,18 @@ from ..ids import (
     deterministic_run_id,
     deterministic_seed,
     ensure_utc,
+    format_iso,
     utcnow,
 )
 from ..models.registry import get_plugin
 from ..scoring.engine import compute_calibration_summary, score_forecasts
 from .forecast_runner import _insert_model_run
+
+
+def _canonical_json_default(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return format_iso(value)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
 def _partition_seasons(
@@ -283,9 +290,13 @@ def run_backtest(
                     }
                 )
 
-    canonical_bytes = json.dumps(generated_rows, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
-        "utf-8"
-    )
+    canonical_bytes = json.dumps(
+        generated_rows,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        default=_canonical_json_default,
+    ).encode("utf-8")
     output_digest = hashlib.sha256(canonical_bytes).hexdigest()
 
     inserted = 0
