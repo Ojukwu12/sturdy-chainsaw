@@ -21,6 +21,7 @@ from .services.actions import (
 )
 from .services.backtest_runner import run_backtest
 from .services.forecast_runner import run_live_forecasts
+from .services.holdout_readiness import check_holdout_readiness
 
 
 def _print(data: Any) -> None:
@@ -97,6 +98,12 @@ def main(argv: list[str] | None = None) -> int:
     p_ho.add_argument("--override", action="store_true", help="Explicitly override one-shot holdout guard")
     p_ho.add_argument("--actor", default="cli")
 
+    p_hr = sub.add_parser(
+        "holdout-readiness",
+        help="Check completed-season data and dry-run the configured holdout without writing forecasts",
+    )
+    p_hr.add_argument("league_code")
+
     args = parser.parse_args(argv)
     cfg = load_config()
     db = Database()
@@ -140,6 +147,15 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "backtest":
         _print(run_backtest(db, cfg, league_code=args.league_code, run_kind="backtest", use_team_news=args.use_team_news, actor="cli"))
     elif args.cmd == "holdout":
+        readiness = check_holdout_readiness(
+            db,
+            cfg,
+            league_code=args.league_code,
+            allow_already_evaluated=args.override,
+        )
+        if not readiness["can_run"]:
+            _print(readiness)
+            return 2
         _print(
             run_backtest(
                 db,
@@ -150,6 +166,8 @@ def main(argv: list[str] | None = None) -> int:
                 actor=args.actor,
             )
         )
+    elif args.cmd == "holdout-readiness":
+        _print(check_holdout_readiness(db, cfg, league_code=args.league_code))
     return 0
 
 

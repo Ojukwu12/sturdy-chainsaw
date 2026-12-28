@@ -38,6 +38,10 @@ class TestBacktestAndHoldout(unittest.TestCase):
         seed_football_seasons(db, seasons=("2022-23", "2023-24", "2024-25"))
         first = run_backtest(db, cfg, league_code="ES1", run_kind="holdout", actor="tester")
         self.assertGreater(first["n_forecasts"], 0)
+        self.assertEqual(
+            db.fetchone("SELECT COUNT(*) AS n FROM holdout_run_locks")["n"],
+            0,
+        )
 
         with self.assertRaises(RuntimeError):
             run_backtest(db, cfg, league_code="ES1", run_kind="holdout", actor="tester")

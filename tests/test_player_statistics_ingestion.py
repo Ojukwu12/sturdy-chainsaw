@@ -45,7 +45,7 @@ class TestPlayerStatisticsIngestion(unittest.TestCase):
         )
         stored = self.db.fetchone(
             """
-            SELECT person_id, game_id, game_datetime_est, num_minutes, points
+            SELECT person_id, game_id, game_datetime_est, num_minutes, points, player_name
             FROM player_game_statistics
             """
         )
@@ -57,6 +57,21 @@ class TestPlayerStatisticsIngestion(unittest.TestCase):
         self.assertEqual(stored["game_datetime_est"], "2026-12-26 22:30:00")
         self.assertEqual(stored["person_id"], "123")
         self.assertEqual(stored["points"], 4)
+        self.assertIsNone(stored["player_name"])
+
+    def test_import_preserves_optional_source_player_name(self) -> None:
+        headers = f"firstName,lastName,{HEADERS}"
+        row = (
+            "A'ja,Wilson,123,game-1,1610612746,1610612763,2026-12-26 22:30:00,"
+            "Regular Season,18.25,4,2,0,0,4,1,0.25,2,1,0.5,2,1,0.5,1,1,2,3,2,-13"
+        )
+        ingest_player_statistics_csv(
+            self.db,
+            league_code="NBA",
+            csv_file=StringIO(f"{headers}\n{row}\n"),
+        )
+        stored = self.db.fetchone("SELECT player_name FROM player_game_statistics")
+        self.assertEqual(stored["player_name"], "A'ja Wilson")
 
     def test_missing_required_column_fails_before_import(self) -> None:
         with self.assertRaisesRegex(ValueError, "missing required columns: points"):

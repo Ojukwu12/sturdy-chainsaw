@@ -25,6 +25,41 @@ from ..ids import (
 from ..models.registry import get_plugin
 
 
+MODEL_VIEW_FULL = "full-season"
+MODEL_VIEW_LAST_5 = "last-5"
+MODEL_VIEW_LAST_10 = "last-10"
+MODEL_VIEW_OPPONENT_REACTION = "opponent-reaction"
+
+
+def _filter_last_matches(
+    training: list[dict[str, Any]],
+    *,
+    cutoff: datetime,
+    match_count: int,
+) -> list[dict[str, Any]]:
+    """Keep only each team's last N matches, excluding any match at/after cutoff."""
+    eligible: list[dict[str, Any]] = []
+    for match in training:
+        kickoff = ensure_utc(match["kickoff_at"])
+        if kickoff is None or kickoff >= cutoff:
+            continue
+        eligible.append(match)
+    eligible.sort(key=lambda m: ensure_utc(m["kickoff_at"]) or cutoff)
+
+    retained_ids: set[str] = set()
+    team_matches: dict[str, list[dict[str, Any]]] = {}
+    for match in eligible:
+        for team_field in ("home_team_id", "away_team_id"):
+            team_id = str(match[team_field])
+            team_matches.setdefault(team_id, []).append(match)
+    for matches in team_matches.values():
+        unique_by_id = {str(match["match_id"]): match for match in matches}
+        ordered = sorted(unique_by_id.values(), key=lambda m: ensure_utc(m["kickoff_at"]) or cutoff)
+        for match in ordered[-match_count:]:
+            retained_ids.add(str(match["match_id"]))
+    return [match for match in eligible if str(match["match_id"]) in retained_ids]
+
+
 def _insert_model_run(
     db: Database,
     *,
@@ -293,6 +328,181 @@ def run_live_forecasts(
                     conn=conn,
                 )
                 forecasts_inserted += 1
+
+    # Store separate model-view runs. The full-season run above is unchanged.
+    view_specs = (
+        (MODEL_VIEW_LAST_5, 5),
+        (MODEL_VIEW_LAST_10, 10),
+    )
+    with db.connect() as conn:
+        for view_name, match_count in view_specs:
+            view_training = _filter_last_matches(
+                training,
+                cutoff=now,
+                match_count=match_count,
+            )
+            view_fitted = plugin.fit(view_training, as_of_cutoff=now, sport_config=sport_cfg)
+            view_version = f"{plugin.version}-{view_name}"
+            view_seed = deterministic_seed("live", cfg.config_hash, league_code, now.isoformat(), view_name)
+            view_run_id = deterministic_run_id(
+                "live",
+                league_code,
+                plugin.name,
+                view_version,
+                cfg.config_hash,
+                now,
+                seed=view_seed,
+                use_team_news=news_enabled,
+            )
+            view_params = dict(view_fitted.params)
+            view_params["model_view"] = view_name
+            view_params["shrinkage"] = "league-average-l2"
+            view_params["cutoff_timestamp"] = now.isoformat().replace("+00:00", "Z")
+            _insert_model_run(
+                db,
+                run_id=view_run_id,
+                run_kind="live",
+                league_code=league_code,
+                model_plugin=plugin.name,
+                model_version=view_version,
+                config_hash=cfg.config_hash,
+                seed=view_seed,
+                train_start=ensure_utc(view_training[0]["kickoff_at"]) if view_training else None,
+                train_end=ensure_utc(view_training[-1]["kickoff_at"]) if view_training else None,
+                as_of_cutoff=now,
+                use_team_news=news_enabled,
+                n_training_matches=len(view_training),
+                params=view_params,
+                conn=conn,
+            )
+
+            for m in upcoming:
+                ko = ensure_utc(m["kickoff_at"])
+                assert ko is not None
+                news_cutoff_at = ko - timedelta(minutes=news_cutoff_min)
+                as_of_cutoff = min(now, news_cutoff_at)
+                news_events = get_team_news_as_of(db, match_id=m["match_id"], as_of_cutoff=as_of_cutoff)
+                home_adj = compute_team_news_adjustment(
+                    news_events,
+                    team_id=m["home_team_id"],
+                    min_mult=min_mult,
+                    max_mult=max_mult,
+                    enabled=news_enabled,
+                )
+                away_adj = compute_team_news_adjustment(
+                    news_events,
+                    team_id=m["away_team_id"],
+                    min_mult=min_mult,
+                    max_mult=max_mult,
+                    enabled=news_enabled,
+                )
+                odds_map = get_odds_snapshots_as_of(
+                    db,
+                    match_id=m["match_id"],
+                    as_of_cutoff=as_of_cutoff,
+                    snapshot_kinds=("forecast_time", "poll", "opening"),
+                    max_snapshot_age_min=max_age_min,
+                )
+                ref_lines: dict[str, list[float]] = {}
+                for (omkt, _osel, olv) in odds_map:
+                    if olv is not None:
+                        ref_lines.setdefault(omkt, []).append(float(olv))
+                match_seed = deterministic_seed(cfg.config_hash, m["match_id"], as_of_cutoff.isoformat(), view_name)
+                preds, _drivers = plugin.predict_match(
+                    view_fitted,
+                    match=m,
+                    sport_config=sport_cfg,
+                    home_news=home_adj,
+                    away_news=away_adj,
+                    seed=match_seed,
+                    reference_lines=ref_lines,
+                )
+                for p in preds:
+                    lv = None if p.line_value is None else round(float(p.line_value), 2)
+                    snap = odds_map.get((p.market, p.selection, lv))
+                    o_val = float(snap["decimal_odds"]) if snap is not None else None
+                    o_ts = ensure_utc(snap["captured_at"]) if snap is not None else None
+                    o_src = f"{snap['source_name']}:{snap['bookmaker']}" if snap is not None else None
+                    p_status = snap["price_status"] if snap is not None else "missing_at_forecast"
+                    fid = deterministic_forecast_id(view_run_id, m["match_id"], p.market, p.selection, lv)
+                    if db.fetchone("SELECT forecast_id FROM forecasts WHERE forecast_id = ?", (fid,), conn=conn):
+                        continue
+                    db.execute(
+                        """
+                        INSERT INTO forecasts (
+                          forecast_id, run_id, generated_at, kickoff_at, as_of_cutoff,
+                          news_cutoff_at, model_version, config_hash, league_code, match_id,
+                          market, selection, line_value, probability,
+                          prob_win, prob_half_win, prob_push, prob_half_loss, prob_loss,
+                          expected_return, joint_method,
+                          odds_at_forecast, odds_timestamp, odds_source, price_status, drivers_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            fid,
+                            view_run_id,
+                            now,
+                            ko,
+                            as_of_cutoff,
+                            news_cutoff_at,
+                            view_version,
+                            cfg.config_hash,
+                            league_code,
+                            m["match_id"],
+                            p.market,
+                            p.selection,
+                            lv,
+                            round(float(p.probability), 8),
+                            None if p.prob_win is None else round(float(p.prob_win), 8),
+                            None if p.prob_half_win is None else round(float(p.prob_half_win), 8),
+                            None if p.prob_push is None else round(float(p.prob_push), 8),
+                            None if p.prob_half_loss is None else round(float(p.prob_half_loss), 8),
+                            None if p.prob_loss is None else round(float(p.prob_loss), 8),
+                            None if p.expected_return is None else round(float(p.expected_return), 8),
+                            p.joint_method,
+                            o_val,
+                            o_ts,
+                            o_src,
+                            p_status,
+                            json.dumps(p.drivers, sort_keys=True),
+                        ),
+                        conn=conn,
+                    )
+                    forecasts_inserted += 1
+
+        opponent_version = f"{plugin.version}-{MODEL_VIEW_OPPONENT_REACTION}"
+        opponent_seed = deterministic_seed("live", cfg.config_hash, league_code, now.isoformat(), MODEL_VIEW_OPPONENT_REACTION)
+        opponent_run_id = deterministic_run_id(
+            "live",
+            league_code,
+            plugin.name,
+            opponent_version,
+            cfg.config_hash,
+            now,
+            seed=opponent_seed,
+            use_team_news=news_enabled,
+        )
+        _insert_model_run(
+            db,
+            run_id=opponent_run_id,
+            run_kind="live",
+            league_code=league_code,
+            model_plugin=plugin.name,
+            model_version=opponent_version,
+            config_hash=cfg.config_hash,
+            seed=opponent_seed,
+            train_start=None,
+            train_end=None,
+            as_of_cutoff=now,
+            use_team_news=news_enabled,
+            n_training_matches=0,
+            params={
+                "model_view": MODEL_VIEW_OPPONENT_REACTION,
+                "status": "insufficient_data",
+                "cutoff_timestamp": now.isoformat().replace("+00:00", "Z"),
+            },
+            conn=conn,
+        )
 
     return {
         "run_id": run_id,

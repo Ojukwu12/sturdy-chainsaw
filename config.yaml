@@ -5,6 +5,7 @@ schema_version: "2.0"
 governance:
   min_sample_for_edge_claim: 1000
   min_calibration_band_n: 50
+  holdout_min_completed_season_ratio: 0.8
   calibration_bin_edges: [0.00, 0.10, 0.20, 0.30, 0.40, 0.50, 0.55, 0.60, 0.65, 0.70, 0.80, 0.90, 1.00]
   max_snapshot_age_min: 180
   scoring_version: "v2.0"
@@ -22,6 +23,17 @@ recommendations:
   longshot_min_odds: 5.0
   longshot_min_edge: 0.05
   max_longshots_per_market: 3
+  pick_slots:
+    low_risk:
+      max_odds: 1.80
+      min_probability: 0.65
+    high_risk_high_probability:
+      min_odds: 1.80
+      max_odds: 2.80
+      min_probability: 0.45
+    high_risk_low_probability:
+      min_odds: 4.00
+      max_probability: 0.25
 
 team_news:
   # Quantitative adjustment is opt-in and bounded to prevent manual overreaction.
@@ -90,6 +102,8 @@ sports:
       - "team_total_away"
       - "quarter_markets"
     min_period_matches: 40
+    player_prop_lookback_games: 10
+    player_prop_minimum_games: 5
     quarter_total_offsets: [-4.5, -2.5, 0.5, 2.5, 4.5]
     spread_offsets: [-8.5, -6.5, -5.0, -4.5, -3.5, -2.5, -1.5, 0.0, 1.5, 2.5, 3.5, 4.5, 5.0, 6.5, 8.5]
     total_offsets: [-6.0, -3.5, -1.5, 0.0, 1.5, 3.5, 6.0]

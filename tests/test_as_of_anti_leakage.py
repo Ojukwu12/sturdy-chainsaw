@@ -14,9 +14,34 @@ from predictor.as_of import (
 )
 from predictor.ingestion.base import insert_odds_snapshot
 from predictor.ingestion.team_news import add_team_news_event
+from predictor.services.forecast_runner import _filter_last_matches
 
 
 class TestAsOfAntiLeakage(unittest.TestCase):
+    def test_last_match_view_excludes_match_on_cutoff_date(self) -> None:
+        cutoff = datetime(2026, 1, 10, 18, 0, tzinfo=timezone.utc)
+        training = []
+        for index, kickoff in enumerate(
+            (
+                datetime(2026, 1, 8, 18, 0, tzinfo=timezone.utc),
+                datetime(2026, 1, 9, 18, 0, tzinfo=timezone.utc),
+                cutoff,
+                datetime(2026, 1, 11, 18, 0, tzinfo=timezone.utc),
+            )
+        ):
+            training.append(
+                {
+                    "match_id": f"m{index}",
+                    "kickoff_at": kickoff.isoformat(),
+                    "home_team_id": "team-a",
+                    "away_team_id": "team-b",
+                }
+            )
+
+        filtered = _filter_last_matches(training, cutoff=cutoff, match_count=5)
+        ids = {row["match_id"] for row in filtered}
+        self.assertEqual(ids, {"m0", "m1"})
+
     def test_rejects_matches_not_finished_by_cutoff(self) -> None:
         db, _cfg = make_test_env()
         seed_football_seasons(db, seasons=("2024-25",))

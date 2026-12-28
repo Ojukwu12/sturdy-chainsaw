@@ -288,6 +288,15 @@ CREATE TABLE IF NOT EXISTS audit_log (
   details_json        TEXT NOT NULL DEFAULT '{}'
 );
 
+CREATE TABLE IF NOT EXISTS holdout_run_locks (
+  league_code         TEXT NOT NULL REFERENCES league_registry(league_code),
+  config_hash         TEXT NOT NULL,
+  claim_id            TEXT NOT NULL UNIQUE,
+  started_at          TEXT NOT NULL,
+  actor               TEXT NOT NULL,
+  PRIMARY KEY (league_code, config_hash)
+);
+
 CREATE TABLE IF NOT EXISTS ingestion_runs (
   ingestion_id        TEXT PRIMARY KEY,
   source_name         TEXT NOT NULL,
@@ -317,6 +326,7 @@ CREATE TABLE IF NOT EXISTS api_quota_log (
 CREATE TABLE IF NOT EXISTS player_game_statistics (
   league_code          TEXT NOT NULL REFERENCES league_registry(league_code),
   person_id            TEXT NOT NULL,
+  player_name          TEXT,
   game_id              TEXT NOT NULL,
   player_team_id       TEXT NOT NULL,
   opponent_team_id     TEXT NOT NULL,
@@ -418,6 +428,7 @@ APP_DATA_DELETE_ORDER = (
     "player_game_statistics",
     "odds_snapshots",
     "match_source_ids",
+    "holdout_run_locks",
     "audit_log",
     "ingestion_runs",
     "api_quota_log",
@@ -592,6 +603,11 @@ class Database:
                 for column in period_columns:
                     if column not in existing_columns:
                         conn.execute(f"ALTER TABLE matches ADD COLUMN {column} INTEGER")
+                player_columns = {
+                    row["name"] for row in conn.execute("PRAGMA table_info(player_game_statistics)").fetchall()
+                }
+                if "player_name" not in player_columns:
+                    conn.execute("ALTER TABLE player_game_statistics ADD COLUMN player_name TEXT")
             return
 
         if migrations_dir is None:

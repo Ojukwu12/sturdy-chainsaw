@@ -6,12 +6,14 @@ import asyncio
 import os
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import patch
 
 import httpx
 
 from tests.helpers import make_test_env
 from predictor.ingestion.balldontlie import ingest_games_payload
+from predictor.ingestion.base import resolve_or_create_team, upsert_match
 from predictor.ingestion.basketball_csv import ingest_basketball_csv_text
 from predictor.ingestion.football_data_co_uk import ingest_csv_text
 from predictor.ingestion.football_data_org import ingest_matches_payload
@@ -50,6 +52,123 @@ class TestApiAndIngestion(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.db.close()
+
+    def test_enabled_league_api_returns_no_disabled_leagues(self) -> None:
+        response = self.client.get("/api/leagues?enabled_only=true", headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), [])
+
+    def test_match_market_grid_and_basketball_layout_are_present(self) -> None:
+        response = self.client.get(
+            "/api/matches/not-found/market-grid?model_view=opponent-reaction",
+            headers=self.headers,
+        )
+        self.assertEqual(response.status_code, 404)
+
+        html = (Path(__file__).resolve().parents[1] / "src/predictor/web/static/index.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('id="market-board"', html)
+        self.assertIn("model probability", html.lower())
+        self.assertIn("Games &amp; Markets", html)
+        self.assertIn('id="model-recommendation"', html)
+        self.assertIn("NBA Player Projections", html)
+        self.assertIn("Minutes are projections", html)
+
+    def test_holdout_site_action_requires_current_readiness(self) -> None:
+        readiness = self.client.get(
+            "/api/holdout/readiness?league_code=E0",
+            headers=self.headers,
+        )
+        self.assertEqual(readiness.status_code, 200)
+        self.assertFalse(readiness.json()["can_run"])
+        self.assertTrue(readiness.json()["blockers"])
+
+        run = self.client.post(
+            "/api/actions/backtest",
+            headers=self.headers,
+            json={"league_code": "E0", "run_kind": "holdout"},
+        )
+        self.assertEqual(run.status_code, 409)
+
+    def test_holdout_site_action_rejects_override(self) -> None:
+        run = self.client.post(
+            "/api/actions/backtest",
+            headers=self.headers,
+            json={
+                "league_code": "E0",
+                "run_kind": "holdout",
+                "allow_holdout_override": True,
+            },
+        )
+        self.assertEqual(run.status_code, 409)
+
+    def test_player_projection_endpoint_uses_imported_history_and_marks_it_unvalidated(self) -> None:
+        kickoff = datetime.now(timezone.utc) + timedelta(days=2)
+        home_id = resolve_or_create_team(
+            self.db, league_code="NBA", source_name="test", raw_name="Boston Celtics"
+        )
+        away_id = resolve_or_create_team(
+            self.db, league_code="NBA", source_name="test", raw_name="Miami Heat"
+        )
+        match_id = upsert_match(
+            self.db,
+            league_code="NBA",
+            season="2030-31",
+            home_team_id=home_id,
+            away_team_id=away_id,
+            kickoff_at=kickoff,
+            status="scheduled",
+            source_name="test",
+            external_match_id="player-projection-test",
+        )
+        for index, points in enumerate((12, 15, 18, 21, 24, 27)):
+            played_at = kickoff - timedelta(days=12 - index)
+            self.db.execute(
+                """
+                INSERT INTO player_game_statistics (
+                  league_code, person_id, player_name, game_id, player_team_id,
+                  opponent_team_id, game_datetime_est, game_type, num_minutes, points
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "NBA",
+                    "person-1",
+                    "Test Player",
+                    f"history-{index}",
+                    "team-1",
+                    "team-2",
+                    played_at.strftime("%Y-%m-%d %H:%M:%S"),
+                    "Regular Season",
+                    30,
+                    points,
+                ),
+            )
+
+        response = self.client.post(
+            f"/api/matches/{match_id}/player-projections",
+            headers=self.headers,
+            json={
+                "person_id": "person-1",
+                "markets": ["points", "minutes_played"],
+                "lines": {"points": 20.5},
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["status"], "unvalidated")
+        self.assertEqual(len(payload["projections"]), 2)
+        self.assertEqual(payload["projections"][0]["training_games"], 6)
+        self.assertEqual(payload["projections"][0]["line_value"], 20.5)
+        self.assertIsNone(payload["projections"][1]["line_value"])
+
+    def test_player_projection_endpoint_returns_not_found_for_missing_match(self) -> None:
+        response = self.client.post(
+            "/api/matches/not-found/player-projections",
+            headers=self.headers,
+            json={"person_id": "person-1", "markets": ["points"]},
+        )
+        self.assertEqual(response.status_code, 404)
 
     def test_auth_protects_private_endpoints(self) -> None:
         self.assertEqual(self.client.get("/health").status_code, 200)
@@ -92,6 +211,80 @@ class TestApiAndIngestion(unittest.TestCase):
         self.assertEqual(params[1], datetime(2024, 8, 15, tzinfo=timezone.utc))
         self.assertEqual(params[2], datetime(2024, 8, 16, tzinfo=timezone.utc))
         self.assertEqual(params[-1], 37)
+
+    def test_football_csv_rejects_bad_date_with_reason(self) -> None:
+        fd_csv = (
+            "Date,Time,HomeTeam,AwayTeam,FTHG,FTAG\n"
+            "not-a-date,19:00,Mallorca,Real Madrid,1,1\n"
+        )
+        result = ingest_csv_text(
+            self.db,
+            league_code="ES1",
+            season="2024-25",
+            csv_text=fd_csv,
+            source_url="https://example.test/SP1.csv",
+        )
+        self.assertEqual(result["rows_read"], 1)
+        self.assertEqual(result["accepted"], 0)
+        self.assertEqual(result["skipped"], 1)
+        self.assertIn("Unparseable date", result["rejected"][0]["reasons"][0])
+
+    def test_football_csv_stores_derived_matchdays_and_rerun_is_identical(self) -> None:
+        fd_csv = (
+            "Date,Time,HomeTeam,AwayTeam,FTHG,FTAG,HTHG,HTAG,HC,AC\n"
+            "18/08/2024,19:00,Mallorca,Real Madrid,1,1,0,1,4,7\n"
+            "18/08/2024,21:00,Sevilla,Barcelona,2,0,1,0,5,6\n"
+            "25/08/2024,19:00,Real Madrid,Sevilla,3,1,2,0,8,3\n"
+        )
+        first = ingest_csv_text(
+            self.db,
+            league_code="ES1",
+            season="2024-25",
+            csv_text=fd_csv,
+            source_url="https://example.test/SP1.csv",
+        )
+        second = ingest_csv_text(
+            self.db,
+            league_code="ES1",
+            season="2024-25",
+            csv_text=fd_csv,
+            source_url="https://example.test/SP1.csv",
+        )
+        self.assertEqual(first["matches_upserted"], 3)
+        self.assertEqual(second["matches_upserted"], 3)
+        self.assertEqual(second["odds_inserted"], 0)
+        matchdays = [
+            r["matchday"]
+            for r in self.db.fetchall(
+                "SELECT matchday FROM matches WHERE league_code = 'ES1' AND season = '2024-25' "
+                "ORDER BY kickoff_at"
+            )
+        ]
+        self.assertEqual(matchdays, [1, 1, 2])
+        count = self.db.fetchone(
+            "SELECT COUNT(*) AS n FROM matches WHERE league_code = 'ES1' AND season = '2024-25'"
+        )
+        self.assertEqual(count["n"], 3)
+
+    def test_football_csv_records_checksum_download_and_rejection_summary(self) -> None:
+        fd_csv = (
+            "Date,Time,HomeTeam,AwayTeam,FTHG,FTAG\n"
+            "18/08/2024,19:00,Mallorca,Real Madrid,1,1\n"
+            "25/08/2024,19:00,Sevilla,abc,broken,0\n"
+        )
+        result = ingest_csv_text(
+            self.db,
+            league_code="ES1",
+            season="2024-25",
+            csv_text=fd_csv,
+            source_url="https://example.test/SP1.csv",
+        )
+        provenance = result["provenance"]
+        self.assertEqual(provenance["source_url"], "https://example.test/SP1.csv")
+        self.assertEqual(len(provenance["source_checksum_sha256"]), 64)
+        self.assertTrue(provenance["downloaded_at"].endswith("Z"))
+        self.assertEqual(result["accepted"], 1)
+        self.assertEqual(result["rejected"][0]["reasons"][0], "FTHG must be numeric, got 'broken'")
 
     def test_football_and_basketball_parsers_are_idempotent(self) -> None:
         fd_csv = (

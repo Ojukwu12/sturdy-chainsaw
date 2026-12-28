@@ -6,7 +6,7 @@ import json
 import math
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
@@ -20,6 +20,7 @@ from ..ids import ensure_utc
 from ..ingestion.basketball_csv import ingest_basketball_csv_text
 from ..ingestion.team_news import add_team_news_event
 from ..scoring.engine import compute_calibration_summary, score_forecasts
+from ..scoring.vig import remove_vig
 from ..services.actions import (
     action_fetch_odds,
     action_run_pipeline,
@@ -29,6 +30,8 @@ from ..services.actions import (
 )
 from ..services.backtest_runner import run_backtest
 from ..services.forecast_runner import run_live_forecasts
+from ..services.holdout_readiness import check_holdout_readiness
+from ..services.player_props import forecast_player_markets
 from .auth import SESSION_COOKIE_NAME, require_auth, verify_token_value
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -84,6 +87,14 @@ class BasketballCsvRequest(BaseModel):
     csv_text: str
 
 
+class PlayerProjectionRequest(BaseModel):
+    person_id: str = Field(min_length=1, max_length=64)
+    markets: list[
+        Literal["points", "rebounds", "assists", "steals", "blocks", "minutes_played"]
+    ] = Field(min_length=1, max_length=6)
+    lines: dict[str, float] = Field(default_factory=dict)
+
+
 def _parse_json_field(val: Any) -> Any:
     if isinstance(val, str):
         try:
@@ -94,8 +105,31 @@ def _parse_json_field(val: Any) -> Any:
 
 
 def _recommendation_edge(row: dict[str, Any], odds: float) -> float | None:
-    outcome_fields = ("prob_win", "prob_half_win", "prob_push", "prob_half_loss", "prob_loss")
-    values = [row.get(field) for field in outcome_fields]
+    market_probability = row.get("market_removed_probability")
+    if market_probability is None:
+        return None
+    try:
+        fair_probability = float(market_probability)
+        probability = float(row["probability"])
+    except (TypeError, ValueError):
+        return None
+    if (
+        not math.isfinite(fair_probability)
+        or not 0.0 <= fair_probability <= 1.0
+        or not math.isfinite(probability)
+        or not 0.0 <= probability <= 1.0
+        or not math.isfinite(odds)
+        or odds <= 1.0
+    ):
+        return None
+    return probability - fair_probability
+
+
+def _expected_return(row: dict[str, Any], odds: float) -> float | None:
+    if not math.isfinite(odds) or odds <= 1.0:
+        return None
+    fields = ("prob_win", "prob_half_win", "prob_push", "prob_half_loss", "prob_loss")
+    values = [row.get(field) for field in fields]
     if all(value is not None for value in values):
         probabilities = [float(value) for value in values if value is not None]
         if (
@@ -103,21 +137,101 @@ def _recommendation_edge(row: dict[str, Any], odds: float) -> float | None:
             and abs(sum(probabilities) - 1.0) <= 1e-4
         ):
             win, half_win, push, half_loss, loss = probabilities
-            return sum(
-                probability * payout
-                for probability, payout in (
-                    (win, odds - 1.0),
-                    (half_win, (odds - 1.0) * 0.5),
-                    (push, 0.0),
-                    (half_loss, -0.5),
-                    (loss, -1.0),
-                )
+            return (
+                win * (odds - 1.0)
+                + half_win * (odds - 1.0) * 0.5
+                - half_loss * 0.5
+                - loss
             )
-
-    probability = float(row["probability"])
+    try:
+        probability = float(row["probability"])
+    except (KeyError, TypeError, ValueError):
+        return None
     if not math.isfinite(probability) or not 0.0 <= probability <= 1.0:
         return None
     return probability * odds - 1.0
+
+
+def _model_view_clause(alias: str, model_view: str) -> tuple[str, tuple[str, ...]]:
+    if model_view == "full-season":
+        return (
+            f"{alias}.model_version NOT LIKE '%-last-5' "
+            f"AND {alias}.model_version NOT LIKE '%-last-10' "
+            f"AND {alias}.model_version NOT LIKE '%-opponent-reaction'",
+            (),
+        )
+    if model_view in ("last-5", "last-10", "opponent-reaction"):
+        return f"{alias}.model_version LIKE ?", (f"%-{model_view}",)
+    raise ValueError(f"Unsupported model view: {model_view}")
+
+
+def _calibration_counts(
+    database: Database,
+    *,
+    league_code: str,
+    model_view: str,
+) -> dict[str, int]:
+    view_clause, view_params = _model_view_clause("f", model_view)
+    rows = database.fetchall(
+        f"""
+        SELECT f.market, COUNT(DISTINCT f.forecast_id) AS sample_count
+        FROM forecasts f
+        JOIN forecast_scores fs ON fs.forecast_id = f.forecast_id
+        WHERE f.league_code = ? AND {view_clause}
+          AND fs.outcome_realized IS NOT NULL
+        GROUP BY f.market
+        """,
+        (league_code, *view_params),
+    )
+    return {str(row["market"]): int(row["sample_count"]) for row in rows}
+
+
+def _build_model_recommendation(
+    rows: list[dict[str, Any]],
+    *,
+    calibration_counts: dict[str, int],
+    minimum_calibration_samples: int,
+) -> dict[str, Any]:
+    candidates: list[dict[str, Any]] = []
+    for row in rows:
+        odds = row.get("odds_at_forecast")
+        if odds is None:
+            continue
+        edge = _recommendation_edge(row, float(odds))
+        expected_return = _expected_return(row, float(odds))
+        if edge is None or edge <= 0.0 or expected_return is None or expected_return <= 0.0:
+            continue
+        candidate = dict(row)
+        candidate["gap"] = edge
+        candidate["expected_return"] = expected_return
+        candidate["calibration_samples"] = calibration_counts.get(str(row["market"]), 0)
+        candidates.append(candidate)
+
+    if not candidates:
+        return {
+            "status": "no_positive_value",
+            "candidate": None,
+            "minimum_calibration_samples": minimum_calibration_samples,
+        }
+    selected = sorted(
+        candidates,
+        key=lambda item: (
+            -float(item["expected_return"]),
+            -float(item["gap"]),
+            -float(item["probability"]),
+            str(item["market"]),
+            str(item["selection"]),
+        ),
+    )[0]
+    return {
+        "status": (
+            "recommended"
+            if selected["calibration_samples"] >= minimum_calibration_samples
+            else "insufficient_calibration"
+        ),
+        "candidate": selected,
+        "minimum_calibration_samples": minimum_calibration_samples,
+    }
 
 
 def _kelly_fraction(row: dict[str, Any], odds: float) -> float | None:
@@ -190,6 +304,81 @@ def _recommendation_confidence_key(item: dict[str, Any]) -> tuple[float, str, st
     )
 
 
+def _build_pick_slots(
+    rows: list[dict[str, Any]],
+    recommendations_cfg: dict[str, Any],
+) -> dict[str, dict[str, Any] | None]:
+    slots_cfg = recommendations_cfg.get("pick_slots")
+    if not isinstance(slots_cfg, dict):
+        raise KeyError("recommendations.pick_slots is required")
+
+    slot_defs = (
+        (
+            "low_risk",
+            lambda odds, probability: (
+                odds <= float(slots_cfg["low_risk"]["max_odds"])
+                and probability >= float(slots_cfg["low_risk"]["min_probability"])
+            ),
+            "Market odds <= configured max and model probability >= configured minimum",
+        ),
+        (
+            "high_risk_high_probability",
+            lambda odds, probability: (
+                float(slots_cfg["high_risk_high_probability"]["min_odds"]) <= odds
+                <= float(slots_cfg["high_risk_high_probability"]["max_odds"])
+                and probability >= float(slots_cfg["high_risk_high_probability"]["min_probability"])
+            ),
+            "Market odds within configured high-risk range and model probability >= configured minimum",
+        ),
+        (
+            "high_risk_low_probability",
+            lambda odds, probability: (
+                odds >= float(slots_cfg["high_risk_low_probability"]["min_odds"])
+                and probability <= float(slots_cfg["high_risk_low_probability"]["max_probability"])
+            ),
+            "Market odds >= configured minimum and model probability <= configured maximum",
+        ),
+    )
+
+    result: dict[str, dict[str, Any] | None] = {
+        slot_name: None for slot_name, _qualifies, _rule in slot_defs
+    }
+    used_forecast_ids: set[str] = set()
+    for slot_name, qualifies, rule in slot_defs:
+        candidates: list[dict[str, Any]] = []
+        for row in rows:
+            forecast_id = str(row["forecast_id"])
+            if forecast_id in used_forecast_ids:
+                continue
+            odds = row.get("odds_at_forecast")
+            if odds is None:
+                continue
+            odds = float(odds)
+            probability = float(row["probability"])
+            if not qualifies(odds, probability):
+                continue
+            edge = _recommendation_edge(row, odds)
+            if edge is None or edge <= 0.0:
+                continue
+            candidate = dict(row)
+            candidate["gap"] = edge
+            candidate["rule"] = rule
+            candidates.append(candidate)
+        if candidates:
+            selected = sorted(
+                candidates,
+                key=lambda item: (
+                    -float(item["gap"]),
+                    -float(item["probability"]),
+                    str(item["match_id"]),
+                    str(item["selection"]),
+                ),
+            )[0]
+            used_forecast_ids.add(str(selected["forecast_id"]))
+            result[slot_name] = selected
+    return result
+
+
 def _build_recommendations(
     rows: list[dict[str, Any]],
     recommendations_cfg: dict[str, Any],
@@ -245,7 +434,10 @@ def _build_recommendations(
             if str(item["forecast_id"]) not in longshot_ids:
                 item["recommendation_type"] = "model_pick"
                 recommendations.append(item)
-        recommendations.extend(longshots)
+        for item in longshots:
+            item["recommendation_type"] = "longshot"
+            item["calibration_status"] = "unvalidated"
+            recommendations.append(item)
 
     for item in recommendations:
         item.pop("_rank_score", None)
@@ -310,7 +502,7 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
         response.delete_cookie(SESSION_COOKIE_NAME)
         return {"authenticated": False}
 
-    # --- READ-ONLY GET ENDPOINTS ---
+    # --- READ-ONLY API ENDPOINTS ---
 
     @app.get("/api/overview")
     def overview(
@@ -350,27 +542,53 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
     @app.get("/api/leagues")
     def list_leagues(
         sport_family: str | None = None,
+        enabled_only: bool = False,
         _actor: str = Depends(require_auth),
         database: Database = Depends(get_db),
     ) -> list[dict[str, Any]]:
+        where: list[str] = []
+        params: list[Any] = []
         if sport_family:
-            rows = database.fetchall(
-                "SELECT * FROM league_registry WHERE sport_family = ? ORDER BY league_code",
-                (sport_family,),
-            )
-        else:
-            rows = database.fetchall("SELECT * FROM league_registry ORDER BY sport_family, league_code")
+            where.append("sport_family = ?")
+            params.append(sport_family)
+        if enabled_only:
+            where.append("enabled = ?")
+            params.append(True)
+        sql = "SELECT * FROM league_registry"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY sport_family, league_code"
+        rows = database.fetchall(sql, params)
         for r in rows:
             r["enabled"] = bool(r["enabled"])
             r["external_codes_json"] = _parse_json_field(r.get("external_codes_json"))
         return rows
 
+    @app.get("/api/leagues/{league_code}/seasons")
+    def list_league_seasons(
+        league_code: str,
+        _actor: str = Depends(require_auth),
+        database: Database = Depends(get_db),
+    ) -> list[str]:
+        league = database.fetchone(
+            "SELECT league_code FROM league_registry WHERE league_code = ?",
+            (league_code,),
+        )
+        if league is None:
+            raise HTTPException(status_code=404, detail="League not found")
+        rows = database.fetchall(
+            "SELECT season FROM matches WHERE league_code = ? GROUP BY season ORDER BY season DESC",
+            (league_code,),
+        )
+        return [str(row["season"]) for row in rows]
+
     @app.get("/api/matches")
     def list_matches(
         league_code: str | None = None,
+        season: str | None = None,
         sport_family: str | None = None,
         status: str | None = None,
-        limit: int = Query(default=60, ge=1, le=300),
+        limit: int = Query(default=60, ge=1, le=2000),
         _actor: str = Depends(require_auth),
         database: Database = Depends(get_db),
     ) -> list[dict[str, Any]]:
@@ -379,6 +597,9 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
         if league_code:
             where.append("m.league_code = ?")
             params.append(league_code)
+        if season:
+            where.append("m.season = ?")
+            params.append(season)
         if sport_family:
             where.append("lr.sport_family = ?")
             params.append(sport_family)
@@ -395,18 +616,298 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
             JOIN teams ht ON ht.team_id = m.home_team_id
             JOIN teams at ON at.team_id = m.away_team_id
             WHERE {' AND '.join(where)}
-            ORDER BY m.kickoff_at DESC
+            ORDER BY m.kickoff_at ASC, m.match_id ASC
             LIMIT ?
             """,
             params,
         )
         return rows
 
+    @app.get("/api/matches/{match_id}/picks")
+    def get_match_pick_slots(
+        match_id: str,
+        model_view: str = "full-season",
+        _actor: str = Depends(require_auth),
+        database: Database = Depends(get_db),
+        config: AppConfig = Depends(get_cfg),
+    ) -> dict[str, Any]:
+        match = database.fetchone(
+            "SELECT league_code FROM matches WHERE match_id = ?",
+            (match_id,),
+        )
+        if match is None:
+            raise HTTPException(status_code=404, detail="Match not found")
+        try:
+            current_view_clause, current_view_params = _model_view_clause("f", model_view)
+            latest_view_clause, latest_view_params = _model_view_clause("lf", model_view)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        rows = database.fetchall(
+            f"""
+            SELECT f.*, lr.sport_family
+            FROM forecasts f
+            JOIN matches m ON m.match_id = f.match_id
+            JOIN league_registry lr ON lr.league_code = f.league_code
+            WHERE f.match_id = ? AND {current_view_clause}
+              AND f.run_id = (
+                SELECT lf.run_id
+                FROM forecasts lf
+                WHERE lf.match_id = ?
+                  AND {latest_view_clause}
+                ORDER BY lf.generated_at DESC, lf.run_id DESC
+                LIMIT 1
+              )
+            """,
+            (match_id, *current_view_params, match_id, *latest_view_params),
+        )
+        for row in rows:
+            snapshot_rows = database.fetchall(
+                """
+                SELECT selection, line_value, decimal_odds
+                FROM odds_snapshots
+                WHERE match_id = ? AND market = ?
+                  AND snapshot_kind = 'forecast_time'
+                  AND captured_at <= ?
+                ORDER BY captured_at DESC
+                """,
+                (match_id, row["market"], row["generated_at"]),
+            )
+            market_odds: dict[str, float] = {}
+            line_value = row.get("line_value")
+            for snapshot in snapshot_rows:
+                snapshot_line = snapshot.get("line_value")
+                same_line = (
+                    (line_value is None and snapshot_line is None)
+                    or (
+                        line_value is not None
+                        and snapshot_line is not None
+                        and round(float(line_value), 2) == round(float(snapshot_line), 2)
+                    )
+                )
+                selection = str(snapshot["selection"])
+                if same_line and selection not in market_odds:
+                    market_odds[selection] = float(snapshot["decimal_odds"])
+            if len(market_odds) >= 2:
+                selections = sorted(market_odds)
+                vig_method = str(config.sport(str(row["sport_family"]))["vig_method_primary"])
+                removed = remove_vig([market_odds[selection] for selection in selections], vig_method)
+                if str(row["selection"]) in selections:
+                    selected_index = selections.index(str(row["selection"]))
+                    row["market_removed_probability"] = removed[selected_index]
+
+        slots = _build_pick_slots(rows, config.raw["recommendations"])
+        calibration_counts = _calibration_counts(
+            database,
+            league_code=str(match["league_code"]),
+            model_view=model_view,
+        )
+        model_recommendation = _build_model_recommendation(
+            rows,
+            calibration_counts=calibration_counts,
+            minimum_calibration_samples=int(config.governance["min_calibration_band_n"]),
+        )
+        return {
+            "match_id": match_id,
+            "model_view": model_view,
+            "low_risk": slots["low_risk"] or {"status": "no pick"},
+            "high_risk_high_probability": slots["high_risk_high_probability"] or {"status": "no pick"},
+            "high_risk_low_probability": slots["high_risk_low_probability"] or {"status": "no pick"},
+            "model_recommendation": model_recommendation,
+        }
+
+    @app.get("/api/matches/{match_id}/market-grid")
+    def get_match_market_grid(
+        match_id: str,
+        model_view: str = "full-season",
+        _actor: str = Depends(require_auth),
+        database: Database = Depends(get_db),
+        config: AppConfig = Depends(get_cfg),
+    ) -> dict[str, Any]:
+        match = database.fetchone(
+            """
+            SELECT m.*, lr.sport_family, lr.name AS league_name,
+                   ht.name AS home_team_name, at.name AS away_team_name
+            FROM matches m
+            JOIN league_registry lr ON lr.league_code = m.league_code
+            JOIN teams ht ON ht.team_id = m.home_team_id
+            JOIN teams at ON at.team_id = m.away_team_id
+            WHERE m.match_id = ?
+            """,
+            (match_id,),
+        )
+        if match is None:
+            raise HTTPException(status_code=404, detail="Match not found")
+
+        try:
+            view_clause, view_params = _model_view_clause("f", model_view)
+            latest_view_clause, latest_view_params = _model_view_clause("lf", model_view)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        rows = database.fetchall(
+            f"""
+            SELECT f.*, mr.n_training_matches, mr.as_of_cutoff AS model_as_of_cutoff
+            FROM forecasts f
+            JOIN model_runs mr ON mr.run_id = f.run_id
+            WHERE f.match_id = ? AND {view_clause}
+              AND f.run_id = (
+                SELECT lf.run_id
+                FROM forecasts lf
+                JOIN model_runs lmr ON lmr.run_id = lf.run_id
+                WHERE lf.match_id = ? AND {latest_view_clause}
+                ORDER BY lf.generated_at DESC, lf.run_id DESC
+                LIMIT 1
+              )
+            ORDER BY f.generated_at DESC, f.market ASC, f.selection ASC
+            """,
+            (match_id, *view_params, match_id, *latest_view_params),
+        )
+        grid: list[dict[str, Any]] = []
+        for row in rows:
+            snapshot_rows = database.fetchall(
+                """
+                SELECT selection, line_value, decimal_odds
+                FROM odds_snapshots
+                WHERE match_id = ? AND market = ? AND snapshot_kind = 'forecast_time'
+                  AND captured_at <= ?
+                ORDER BY captured_at DESC
+                """,
+                (match_id, row["market"], row["generated_at"]),
+            )
+            market_odds: dict[str, float] = {}
+            line_value = row.get("line_value")
+            for snapshot in snapshot_rows:
+                snapshot_line = snapshot.get("line_value")
+                same_line = (
+                    (line_value is None and snapshot_line is None)
+                    or (
+                        line_value is not None
+                        and snapshot_line is not None
+                        and round(float(line_value), 2) == round(float(snapshot_line), 2)
+                    )
+                )
+                selection = str(snapshot["selection"])
+                if same_line and selection not in market_odds:
+                    market_odds[selection] = float(snapshot["decimal_odds"])
+
+            market_removed_probability = None
+            if len(market_odds) >= 2:
+                selections = sorted(market_odds)
+                vig_method = str(config.sport(str(match["sport_family"]))["vig_method_primary"])
+                removed = remove_vig([market_odds[selection] for selection in selections], vig_method)
+                if str(row["selection"]) in selections:
+                    market_removed_probability = removed[selections.index(str(row["selection"]))]
+
+            probability = float(row["probability"])
+            odds = row.get("odds_at_forecast")
+            grid.append(
+                {
+                    "selection": str(row["selection"]),
+                    "line": row.get("line_value"),
+                    "market_odds": float(odds) if odds is not None else None,
+                    "model_probability": probability,
+                    "fair_odds": (1.0 / probability) if probability > 0.0 else None,
+                    "market_probability": market_removed_probability,
+                    "gap": (
+                        probability - market_removed_probability
+                        if market_removed_probability is not None
+                        else None
+                    ),
+                    "sample_size": int(row["n_training_matches"]),
+                    "market": str(row["market"]),
+                    "odds_source": row.get("odds_source"),
+                }
+            )
+
+        return {
+            "match": {
+                "match_id": match["match_id"],
+                "league_code": match["league_code"],
+                "sport_family": match["sport_family"],
+                "league_name": match["league_name"],
+                "season": match["season"],
+                "matchday": match["matchday"],
+                "kickoff_at": match["kickoff_at"],
+                "status": match["status"],
+                "home_team_name": match["home_team_name"],
+                "away_team_name": match["away_team_name"],
+            },
+            "model_view": model_view,
+            "grid": grid,
+            "insufficient_data": model_view == "opponent-reaction" and not grid,
+        }
+
+    @app.post("/api/matches/{match_id}/player-projections")
+    def get_player_projections(
+        match_id: str,
+        body: PlayerProjectionRequest,
+        _actor: str = Depends(require_auth),
+        database: Database = Depends(get_db),
+        config: AppConfig = Depends(get_cfg),
+    ) -> dict[str, Any]:
+        match = database.fetchone(
+            """
+            SELECT m.match_id, m.league_code, m.kickoff_at, m.status, lr.sport_family,
+                   lr.news_cutoff_min
+            FROM matches m
+            JOIN league_registry lr ON lr.league_code = m.league_code
+            WHERE m.match_id = ?
+            """,
+            (match_id,),
+        )
+        if match is None:
+            raise HTTPException(status_code=404, detail="Match not found")
+        if match["sport_family"] != "basketball":
+            raise HTTPException(status_code=422, detail="Player projections are only available for basketball")
+        if match["status"] != "scheduled":
+            raise HTTPException(status_code=409, detail="Player projections require a scheduled match")
+        kickoff = ensure_utc(match["kickoff_at"])
+        assert kickoff is not None
+        now = datetime.now(timezone.utc)
+        if kickoff <= now:
+            raise HTTPException(status_code=409, detail="Player projections are only available before kickoff")
+        if len(set(body.markets)) != len(body.markets):
+            raise HTTPException(status_code=422, detail="markets must not contain duplicates")
+        if set(body.lines).difference(body.markets):
+            raise HTTPException(status_code=422, detail="Each line must correspond to a requested market")
+        if any(not math.isfinite(value) or value < 0 for value in body.lines.values()):
+            raise HTTPException(status_code=422, detail="Lines must be finite and non-negative")
+
+        sport_config = config.sport("basketball")
+        cutoff = kickoff - timedelta(minutes=int(match["news_cutoff_min"]))
+        projections = forecast_player_markets(
+            database,
+            league_code=str(match["league_code"]),
+            player_id=body.person_id,
+            markets=body.markets,
+            as_of_cutoff=cutoff,
+            lines=body.lines,
+            lookback_games=int(sport_config.get("player_prop_lookback_games", 10)),
+            minimum_games=int(sport_config.get("player_prop_minimum_games", 5)),
+        )
+        statuses = {str(projection["status"]) for projection in projections}
+        projection_status = (
+            "unvalidated"
+            if statuses == {"unvalidated"}
+            else "insufficient_data"
+            if statuses == {"insufficient_data"}
+            else "partial"
+        )
+        return {
+            "match_id": match_id,
+            "person_id": body.person_id,
+            "as_of_cutoff": cutoff.isoformat().replace("+00:00", "Z"),
+            "status": projection_status,
+            "projections": projections,
+            "disclaimer": "Research-only rolling baseline; not an availability model or validated betting edge.",
+        }
+
     @app.get("/api/forecasts")
     def list_forecasts(
         league_code: str | None = None,
         match_id: str | None = None,
         market: str | None = None,
+        model_view: str | None = None,
         kickoff_date: date | None = None,
         latest_only: bool = False,
         source_table: str = Query(default="forecasts", pattern="^(forecasts|backtest_forecasts)$"),
@@ -444,6 +945,12 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
         if market:
             where.append("f.market = ?")
             params.append(market)
+        if model_view:
+            if model_view == "full-season":
+                where.append("f.model_version NOT LIKE '%-last-5' AND f.model_version NOT LIKE '%-last-10' AND f.model_version NOT LIKE '%-opponent-reaction'")
+            elif model_view in ("last-5", "last-10", "opponent-reaction"):
+                where.append("f.model_version LIKE ?")
+                params.append(f"%-{model_view}")
         if kickoff_date:
             day_start = datetime.combine(kickoff_date, datetime.min.time(), tzinfo=timezone.utc)
             day_end = day_start + timedelta(days=1)
@@ -452,9 +959,11 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
         params.append(limit)
         rows = database.fetchall(
             f"""
-            SELECT f.*, ht.name AS home_team_name, at.name AS away_team_name, m.status AS match_status
+            SELECT f.*, mr.n_training_matches, mr.as_of_cutoff AS model_as_of_cutoff,
+                   ht.name AS home_team_name, at.name AS away_team_name, m.status AS match_status
             FROM {source_table} f
             JOIN matches m ON m.match_id = f.match_id
+            JOIN model_runs mr ON mr.run_id = f.run_id
             JOIN teams ht ON ht.team_id = m.home_team_id
             JOIN teams at ON at.team_id = m.away_team_id
             WHERE {' AND '.join(where)}
@@ -470,13 +979,22 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
     @app.get("/api/recommendations")
     def get_recommendations(
         league_code: str | None = None,
-        limit: int = Query(default=200, ge=1, le=200),
+        limit: int = Query(default=1000, ge=1, le=1000),
+        model_view: str = "full-season",
+        mode: Literal["market", "by_match"] = "market",
         _actor: str = Depends(require_auth),
         database: Database = Depends(get_db),
         config: AppConfig = Depends(get_cfg),
     ) -> list[dict[str, Any]]:
         where = ["f.league_code = lr.league_code", "m.status = 'scheduled'", "m.kickoff_at > f.generated_at"]
         params: list[Any] = []
+        try:
+            view_clause, view_params = _model_view_clause("f", model_view)
+            latest_view_clause, latest_view_params = _model_view_clause("lf", model_view)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        where.append(view_clause)
+        params.extend(view_params)
         if league_code:
             where.append("f.league_code = ?")
             params.append(league_code)
@@ -484,28 +1002,100 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
         rows = database.fetchall(
             f"""
             SELECT f.*, ht.name AS home_team_name, at.name AS away_team_name,
-                   m.kickoff_at AS match_kickoff, lr.sport_family
+                   m.kickoff_at AS match_kickoff, m.matchday, m.season,
+                   lr.name AS league_name, lr.sport_family
             FROM forecasts f
             JOIN matches m ON m.match_id = f.match_id
             JOIN league_registry lr ON lr.league_code = f.league_code
             JOIN teams ht ON ht.team_id = m.home_team_id
             JOIN teams at ON at.team_id = m.away_team_id
             WHERE {' AND '.join(where)}
-              AND f.run_id IN (
+              AND f.run_id = (
                 SELECT lf.run_id
                 FROM forecasts lf
-                JOIN (
-                  SELECT league_code, MAX(generated_at) AS generated_at
-                  FROM forecasts
-                  GROUP BY league_code
-                ) latest
-                  ON latest.league_code = lf.league_code
-                 AND latest.generated_at = lf.generated_at
+                WHERE lf.league_code = f.league_code
+                  AND {latest_view_clause}
+                GROUP BY lf.run_id
+                ORDER BY MAX(lf.generated_at) DESC, lf.run_id DESC
+                LIMIT 1
               )
             ORDER BY m.kickoff_at ASC, f.probability DESC
             """,
-            params,
+            (*params, *latest_view_params),
         )
+
+        for row in rows:
+            line_value = row.get("line_value")
+            snapshot_rows = database.fetchall(
+                """
+                SELECT selection, line_value, decimal_odds
+                FROM odds_snapshots
+                WHERE match_id = ? AND market = ? AND snapshot_kind = 'forecast_time'
+                  AND captured_at <= ?
+                ORDER BY captured_at DESC
+                """,
+                (row["match_id"], row["market"], row["generated_at"]),
+            )
+            market_odds: dict[str, float] = {}
+            for snapshot in snapshot_rows:
+                snapshot_line = snapshot.get("line_value")
+                same_line = (
+                    (line_value is None and snapshot_line is None)
+                    or (
+                        line_value is not None
+                        and snapshot_line is not None
+                        and round(float(line_value), 2) == round(float(snapshot_line), 2)
+                    )
+                )
+                selection = str(snapshot["selection"])
+                if same_line and selection not in market_odds:
+                    market_odds[selection] = float(snapshot["decimal_odds"])
+            if len(market_odds) >= 2:
+                selections = sorted(market_odds)
+                odds = [market_odds[selection] for selection in selections]
+                vig_method = str(config.sport(str(row["sport_family"]))["vig_method_primary"])
+                removed = remove_vig(odds, vig_method)
+                selected_index = selections.index(str(row["selection"]))
+                row["market_removed_probability"] = removed[selected_index]
+
+        if mode == "by_match":
+            if not league_code:
+                raise HTTPException(
+                    status_code=422,
+                    detail="league_code is required for by-match recommendations",
+                )
+            calibration_counts = _calibration_counts(
+                database,
+                league_code=league_code,
+                model_view=model_view,
+            )
+            rows_by_match: dict[str, list[dict[str, Any]]] = {}
+            for row in rows:
+                rows_by_match.setdefault(str(row["match_id"]), []).append(row)
+            match_recommendations: list[dict[str, Any]] = []
+            minimum_calibration_samples = int(config.governance["min_calibration_band_n"])
+            for match_rows in rows_by_match.values():
+                first = match_rows[0]
+                match_recommendations.append(
+                    {
+                        "match_id": first["match_id"],
+                        "league_code": first["league_code"],
+                        "league_name": first["league_name"],
+                        "sport_family": first["sport_family"],
+                        "season": first["season"],
+                        "matchday": first["matchday"],
+                        "kickoff_at": first["match_kickoff"],
+                        "home_team_name": first["home_team_name"],
+                        "away_team_name": first["away_team_name"],
+                        "model_view": model_view,
+                        "recommendation": _build_model_recommendation(
+                            match_rows,
+                            calibration_counts=calibration_counts,
+                            minimum_calibration_samples=minimum_calibration_samples,
+                        ),
+                    }
+                )
+            return match_recommendations[:limit]
 
         return _build_recommendations(
             rows,
@@ -675,6 +1265,18 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/api/holdout/readiness")
+    def get_holdout_readiness(
+        league_code: str,
+        _actor: str = Depends(require_auth),
+        database: Database = Depends(get_db),
+        config: AppConfig = Depends(get_cfg),
+    ) -> dict[str, Any]:
+        try:
+            return check_holdout_readiness(database, config, league_code=league_code)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @app.post("/api/actions/backtest")
     def api_backtest(
         body: BacktestRequest,
@@ -682,8 +1284,25 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
         database: Database = Depends(get_db),
         config: AppConfig = Depends(get_cfg),
     ) -> dict[str, Any]:
+        readiness: dict[str, Any] | None = None
+        if body.run_kind == "holdout":
+            if body.allow_holdout_override:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Holdout overrides are not available from the site.",
+                )
+            try:
+                readiness = check_holdout_readiness(
+                    database,
+                    config,
+                    league_code=body.league_code,
+                )
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            if not readiness["can_run"]:
+                raise HTTPException(status_code=409, detail=readiness)
         try:
-            return run_backtest(
+            result = run_backtest(
                 database,
                 config,
                 league_code=body.league_code,
@@ -692,6 +1311,11 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
                 allow_holdout_override=body.allow_holdout_override,
                 actor=actor,
             )
+            if readiness is not None:
+                result["readiness"] = readiness
+            return result
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

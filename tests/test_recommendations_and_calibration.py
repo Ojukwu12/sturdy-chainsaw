@@ -9,7 +9,13 @@ from typing import Any, Sequence
 from predictor.config import load_config
 from predictor.db import Database
 from predictor.scoring.engine import compute_calibration_summary, log_loss_component
-from predictor.web.app import _build_recommendations, _kelly_fraction, _recommendation_edge
+from predictor.web.app import (
+    _build_model_recommendation,
+    _build_pick_slots,
+    _build_recommendations,
+    _kelly_fraction,
+    _recommendation_edge,
+)
 
 
 class RowsDatabase(Database):
@@ -26,9 +32,114 @@ class RowsDatabase(Database):
 
 
 class TestRecommendationRanking(unittest.TestCase):
+    def test_model_recommendation_prefers_positive_value_over_high_probability(self) -> None:
+        rows = [
+            {
+                "forecast_id": "favorite",
+                "market": "moneyline",
+                "selection": "home",
+                "probability": 0.80,
+                "odds_at_forecast": 1.20,
+                "market_removed_probability": 0.85,
+            },
+            {
+                "forecast_id": "value",
+                "market": "totals",
+                "selection": "over",
+                "line_value": 2.5,
+                "probability": 0.45,
+                "odds_at_forecast": 3.0,
+                "market_removed_probability": 0.35,
+            },
+        ]
+
+        recommendation = _build_model_recommendation(
+            rows,
+            calibration_counts={"moneyline": 100, "totals": 50},
+            minimum_calibration_samples=50,
+        )
+
+        self.assertEqual(recommendation["status"], "recommended")
+        self.assertEqual(recommendation["candidate"]["forecast_id"], "value")
+        self.assertAlmostEqual(recommendation["candidate"]["expected_return"], 0.35)
+
+    def test_model_recommendation_remains_provisional_below_calibration_gate(self) -> None:
+        row = {
+            "forecast_id": "value",
+            "market": "totals",
+            "selection": "over",
+            "probability": 0.45,
+            "odds_at_forecast": 3.0,
+            "market_removed_probability": 0.35,
+        }
+        recommendation = _build_model_recommendation(
+            [row],
+            calibration_counts={"totals": 49},
+            minimum_calibration_samples=50,
+        )
+
+        self.assertEqual(recommendation["status"], "insufficient_calibration")
+
+    def test_pick_slots_are_empty_without_positive_gap(self) -> None:
+        rows = [
+            {
+                "forecast_id": "m1-home",
+                "match_id": "m1",
+                "selection": "home",
+                "probability": 0.70,
+                "odds_at_forecast": 1.50,
+                "market_removed_probability": 0.75,
+            }
+        ]
+        config = load_config(Path(__file__).resolve().parents[1] / "config.yaml")
+        slots = _build_pick_slots(rows, config.raw["recommendations"])
+        self.assertTrue(all(value is None for value in slots.values()))
+
+    def test_selection_cannot_fill_two_pick_slots(self) -> None:
+        row = {
+            "forecast_id": "m1-home",
+            "match_id": "m1",
+            "selection": "home",
+            "probability": 0.70,
+            "odds_at_forecast": 1.80,
+            "market_removed_probability": 0.60,
+        }
+        config = load_config(Path(__file__).resolve().parents[1] / "config.yaml")
+        slots = _build_pick_slots([row], config.raw["recommendations"])
+        selections = [
+            slot["selection"] for slot in slots.values() if slot is not None
+        ]
+        self.assertEqual(selections, ["home"])
+
+    def test_pick_slot_threshold_edits_change_output(self) -> None:
+        row = {
+            "forecast_id": "m1-home",
+            "match_id": "m1",
+            "selection": "home",
+            "probability": 0.70,
+            "odds_at_forecast": 1.80,
+            "market_removed_probability": 0.60,
+        }
+        config = load_config(Path(__file__).resolve().parents[1] / "config.yaml")
+        original = dict(config.raw["recommendations"]["pick_slots"])
+        original_slots = _build_pick_slots([row], config.raw["recommendations"])
+        changed = dict(config.raw["recommendations"])
+        changed["pick_slots"] = {
+            "low_risk": {"max_odds": 1.79, "min_probability": 0.71},
+            "high_risk_high_probability": {
+                "min_odds": 1.80,
+                "max_odds": 2.80,
+                "min_probability": 0.45,
+            },
+            "high_risk_low_probability": {"min_odds": 4.0, "max_probability": 0.25},
+        }
+        changed_slots = _build_pick_slots([row], changed)
+        self.assertIsNotNone(original_slots["low_risk"])
+        self.assertIsNone(changed_slots["low_risk"])
+
     def test_kelly_rank_reduces_raw_longshot_edge_dominance(self) -> None:
-        longshot = {"probability": 0.15}
-        favorite = {"probability": 0.55}
+        longshot = {"probability": 0.15, "market_removed_probability": 0.10}
+        favorite = {"probability": 0.55, "market_removed_probability": 0.45}
 
         longshot_edge = _recommendation_edge(longshot, 10.0)
         favorite_edge = _recommendation_edge(favorite, 2.0)
@@ -37,13 +148,14 @@ class TestRecommendationRanking(unittest.TestCase):
         assert longshot_edge is not None and favorite_edge is not None
         assert longshot_kelly is not None and favorite_kelly is not None
 
-        self.assertAlmostEqual(longshot_edge, 0.5)
-        self.assertAlmostEqual(favorite_edge, 0.1)
+        self.assertAlmostEqual(longshot_edge, 0.05)
+        self.assertAlmostEqual(favorite_edge, 0.10)
         self.assertLess(longshot_kelly, favorite_kelly)
 
     def test_expected_edge_accounts_for_partial_outcomes_and_pushes(self) -> None:
         row = {
             "probability": 0.5,
+            "market_removed_probability": 0.45,
             "prob_win": 0.3,
             "prob_half_win": 0.2,
             "prob_push": 0.1,
@@ -53,6 +165,38 @@ class TestRecommendationRanking(unittest.TestCase):
         edge = _recommendation_edge(row, 2.0)
         assert edge is not None
         self.assertAlmostEqual(edge, 0.05)
+
+    def test_model_pick_rank_is_probability_not_edge(self) -> None:
+        rows = [
+            {
+                "forecast_id": "longshot",
+                "league_code": "ES1",
+                "market": "1x2",
+                "match_id": "m1",
+                "selection": "away",
+                "probability": 0.05,
+                "odds_at_forecast": 30.0,
+                "market_removed_probability": 0.03,
+                "kickoff_at": "2026-12-30T18:00:00Z",
+                "price_status": "captured",
+            },
+            {
+                "forecast_id": "favorite",
+                "league_code": "ES1",
+                "market": "1x2",
+                "match_id": "m2",
+                "selection": "home",
+                "probability": 0.60,
+                "odds_at_forecast": 1.9,
+                "market_removed_probability": 0.52,
+                "kickoff_at": "2026-12-30T20:00:00Z",
+                "price_status": "captured",
+            },
+        ]
+        config = load_config(Path(__file__).resolve().parents[1] / "config.yaml")
+        recommendations = _build_recommendations(rows, config.raw["recommendations"], limit=200)
+        model_picks = [item for item in recommendations if item["recommendation_type"] == "model_pick"]
+        self.assertEqual(model_picks[0]["forecast_id"], "favorite")
 
     def test_recommendations_include_top_three_and_hail_marys_per_market(self) -> None:
         config = load_config(Path(__file__).resolve().parents[1] / "config.yaml")
@@ -72,6 +216,7 @@ class TestRecommendationRanking(unittest.TestCase):
                         "selection": "home",
                         "probability": probability,
                         "odds_at_forecast": 10.0 if probability <= 0.20 else 1.8,
+                        "market_removed_probability": probability - 0.06 if probability <= 0.20 else 0.50,
                         "kickoff_at": f"2026-12-{index + 1:02d}T18:00:00Z",
                         "price_status": "captured",
                     }

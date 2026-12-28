@@ -48,6 +48,7 @@ _REQUIRED_COLUMNS = {
 _INSERT_COLUMNS = (
     "league_code",
     "person_id",
+    "player_name",
     "game_id",
     "player_team_id",
     "opponent_team_id",
@@ -83,8 +84,8 @@ def ingest_player_statistics_csv(
 ) -> dict[str, int]:
     """Validate and stream player-game rows into the append-only staging table.
 
-    The source's EST-labeled timestamp is stored verbatim; it is not interpreted
-    as UTC or used by the forecasting models.
+    The source's EST-labeled timestamp is stored verbatim. When available, the
+    source player name is retained for exact provider-name resolution.
     """
     if batch_size < 1:
         raise ValueError("batch_size must be greater than zero")
@@ -129,6 +130,18 @@ def ingest_player_statistics_csv(
                 "gameDateTimeEst": (row.get("gameDateTimeEst") or "").strip(),
                 "gameType": (row.get("gameType") or "").strip(),
             }
+            player_name = (row.get("playerName") or "").strip()
+            if not player_name:
+                player_name = " ".join(
+                    part
+                    for part in (
+                        (row.get("firstName") or "").strip(),
+                        (row.get("lastName") or "").strip(),
+                    )
+                    if part
+                )
+            if player_name and len(player_name) > 160:
+                raise ValueError(f"CSV line {line_number}: player name is too long")
             for column, value in identifiers.items():
                 if not value:
                     raise ValueError(f"CSV line {line_number}: {column} is required")
@@ -156,6 +169,7 @@ def ingest_player_statistics_csv(
                 (
                     league_code,
                     identifiers["personId"],
+                    player_name or None,
                     identifiers["gameId"],
                     identifiers["playerteamId"],
                     identifiers["opponentteamId"],

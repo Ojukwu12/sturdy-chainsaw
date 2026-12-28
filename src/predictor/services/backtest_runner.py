@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from datetime import datetime, timedelta
+from statistics import median
 from typing import Any
 
 from ..as_of import (
@@ -13,7 +15,12 @@ from ..as_of import (
     get_odds_snapshots_as_of,
     get_team_news_as_of,
 )
-from ..audit import has_holdout_been_evaluated, log_audit_event
+from ..audit import (
+    claim_holdout_run,
+    has_holdout_been_evaluated,
+    log_audit_event,
+    release_holdout_run,
+)
 from ..config import AppConfig
 from ..db import Database
 from ..ids import (
@@ -27,6 +34,73 @@ from ..ids import (
 from ..models.registry import get_plugin
 from ..scoring.engine import compute_calibration_summary, score_forecasts
 from .forecast_runner import _insert_model_run
+
+
+def get_season_readiness(
+    db: Database,
+    *,
+    league_code: str,
+    minimum_match_ratio: float,
+) -> list[dict[str, Any]]:
+    rows = db.fetchall(
+        """
+        SELECT season,
+               SUM(CASE WHEN status <> 'cancelled' THEN 1 ELSE 0 END) AS total_matches,
+               SUM(CASE WHEN status = 'finished'
+                         AND home_score IS NOT NULL AND away_score IS NOT NULL
+                        THEN 1 ELSE 0 END) AS finished_matches,
+               SUM(CASE WHEN status IN ('scheduled', 'postponed') THEN 1 ELSE 0 END) AS open_matches,
+               SUM(CASE WHEN status = 'finished'
+                         AND (home_score IS NULL OR away_score IS NULL)
+                        THEN 1 ELSE 0 END) AS invalid_finished_matches
+        FROM matches
+        WHERE league_code = ?
+        GROUP BY season
+        ORDER BY season ASC
+        """,
+        (league_code,),
+    )
+    accepted_counts: list[int] = []
+    assessments: list[dict[str, Any]] = []
+    for row in rows:
+        total = int(row["total_matches"] or 0)
+        finished = int(row["finished_matches"] or 0)
+        open_matches = int(row["open_matches"] or 0)
+        invalid_finished = int(row["invalid_finished_matches"] or 0)
+        reasons: list[str] = []
+        minimum_matches = 1
+        if open_matches:
+            reasons.append(f"{open_matches} scheduled or postponed fixtures remain")
+        if invalid_finished:
+            reasons.append(f"{invalid_finished} finished fixtures lack scores")
+        if total == 0 or finished != total:
+            if not reasons:
+                reasons.append("season has no complete finished results")
+        if len(accepted_counts) >= 3:
+            minimum_matches = max(
+                1,
+                math.ceil(median(accepted_counts[-3:]) * minimum_match_ratio),
+            )
+            if finished < minimum_matches:
+                reasons.append(
+                    f"{finished} finished matches is below the {minimum_matches} "
+                    f"required by the {minimum_match_ratio:.0%} prior-season coverage rule"
+                )
+        complete = not reasons
+        assessments.append(
+            {
+                "season": str(row["season"]),
+                "total_matches": total,
+                "finished_matches": finished,
+                "open_matches": open_matches,
+                "minimum_matches_required": minimum_matches,
+                "complete": complete,
+                "reasons": reasons,
+            }
+        )
+        if complete:
+            accepted_counts.append(finished)
+    return assessments
 
 
 def _canonical_json_default(value: Any) -> Any:
@@ -103,7 +177,7 @@ def _group_refit_batches(
     return [ordered[i : i + step] for i in range(0, len(ordered), step)]
 
 
-def run_backtest(
+def _run_backtest_impl(
     db: Database,
     cfg: AppConfig,
     *,
@@ -131,11 +205,12 @@ def run_backtest(
                 "Re-running requires allow_holdout_override=True and writes an audit_log entry."
             )
 
-    season_rows = db.fetchall(
-        "SELECT DISTINCT season FROM matches WHERE league_code = ? AND status = 'finished' ORDER BY season ASC",
-        (league_code,),
+    season_summaries = get_season_readiness(
+        db,
+        league_code=league_code,
+        minimum_match_ratio=float(cfg.governance["holdout_min_completed_season_ratio"]),
     )
-    all_seasons = [str(r["season"]) for r in season_rows]
+    all_seasons = [str(row["season"]) for row in season_summaries if row["complete"]]
     if not all_seasons:
         return {"league_code": league_code, "run_kind": run_kind, "status": "no_data", "n_forecasts": 0}
 
@@ -300,6 +375,7 @@ def run_backtest(
     output_digest = hashlib.sha256(canonical_bytes).hexdigest()
 
     inserted = 0
+    forecasts_with_odds = sum(row["odds_at_forecast"] is not None for row in generated_rows)
     if persist:
         with db.connect() as conn:
             _insert_model_run(
@@ -406,8 +482,59 @@ def run_backtest(
         "n_matches": len(eval_matches),
         "n_batches": len(batches),
         "n_forecasts": len(generated_rows),
+        "n_forecasts_with_odds": forecasts_with_odds,
+        "forecast_odds_coverage": forecasts_with_odds / len(generated_rows) if generated_rows else 0.0,
         "forecasts_inserted": inserted,
         "output_sha256": output_digest,
         "scoring": score_res,
         "calibration": cal,
     }
+
+
+def run_backtest(
+    db: Database,
+    cfg: AppConfig,
+    *,
+    league_code: str,
+    run_kind: str = "backtest",
+    use_team_news: bool = False,
+    allow_holdout_override: bool = False,
+    actor: str = "system",
+    persist: bool = True,
+    tag: str = "",
+) -> dict[str, Any]:
+    if run_kind != "holdout" or not persist:
+        return _run_backtest_impl(
+            db,
+            cfg,
+            league_code=league_code,
+            run_kind=run_kind,
+            use_team_news=use_team_news,
+            allow_holdout_override=allow_holdout_override,
+            actor=actor,
+            persist=persist,
+            tag=tag,
+        )
+
+    if db.fetchone("SELECT league_code FROM league_registry WHERE league_code = ?", (league_code,)) is None:
+        raise KeyError(f"League not found: {league_code}")
+    claim_id = claim_holdout_run(
+        db,
+        league_code=league_code,
+        config_hash=cfg.config_hash,
+        actor=actor,
+    )
+    try:
+        return _run_backtest_impl(
+            db,
+            cfg,
+            league_code=league_code,
+            run_kind=run_kind,
+            use_team_news=use_team_news,
+            allow_holdout_override=allow_holdout_override,
+            actor=actor,
+            persist=persist,
+            tag=tag,
+        )
+    finally:
+        release_holdout_run(db, claim_id=claim_id)

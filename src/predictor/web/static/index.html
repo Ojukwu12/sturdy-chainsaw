@@ -48,8 +48,9 @@
       </section>
 
       <nav class="tabs">
-        <button class="tab active" data-tab="recommended">Recommended</button>
-        <button class="tab" data-tab="matches">Matches &amp; Forecasts</button>
+        <button class="tab active" data-tab="matches">Games &amp; Markets</button>
+        <button class="tab" data-tab="recommended">Model Recommendations</button>
+        <button class="tab" data-tab="forecasts">Forecast Ledger</button>
         <button class="tab" data-tab="controls">One-Click Controls</button>
         <button class="tab" data-tab="calibration">Calibration &amp; Scoring</button>
         <button class="tab" data-tab="audit">Audit &amp; Quota</button>
@@ -58,29 +59,124 @@
 
       <div id="toast" class="toast hidden"></div>
 
-      <!-- TAB 0: RECOMMENDATIONS -->
-      <section id="tab-recommended" class="tab-panel active">
+      <!-- TAB 0: GAMES & MARKETS -->
+      <section id="tab-matches" class="tab-panel active">
+        <div id="match-navigation" class="match-navigation">
+          <div class="card matchday-card">
+            <div class="panel-header">
+              <div>
+                <h2>Games by Matchday</h2>
+                <p class="muted small-text">Choose a season and matchday to inspect every available fixture.</p>
+              </div>
+              <label class="season-picker">Season
+                <select id="match-season-selector" aria-label="Select season"></select>
+              </label>
+            </div>
+            <div id="matchday-list" class="matchday-list"></div>
+          </div>
+          <div class="card">
+            <h2 id="fixture-list-title">Fixtures</h2>
+            <div id="fixture-list" class="fixture-list"></div>
+          </div>
+        </div>
+        <div id="match-detail" class="match-detail hidden">
+          <div class="match-detail-header">
+            <button id="back-to-fixtures" class="btn small">← All fixtures</button>
+            <div>
+              <h2 id="match-detail-title"></h2>
+              <p id="match-detail-meta" class="muted small-text"></p>
+            </div>
+          </div>
+          <div id="model-recommendation"></div>
+          <div id="match-pick-slots" class="pick-slots"></div>
+          <section id="player-projection-panel" class="card player-projection-panel hidden">
+            <div class="panel-header">
+              <h3>NBA Player Projections</h3>
+              <span class="badge warn">UNVALIDATED</span>
+            </div>
+            <p class="muted small-text">
+              Research-only rolling baseline. Enter a Kaggle <code>personId</code>; the line is optional.
+              Minutes are projections, not confirmed sportsbook markets. Player availability is not modeled.
+            </p>
+            <form id="player-projection-form" class="player-projection-form">
+              <label>Player ID
+                <input name="person_id" required maxlength="64" placeholder="Kaggle personId" />
+              </label>
+              <label>Market
+                <select name="market">
+                  <option value="points">Points</option>
+                  <option value="rebounds">Rebounds</option>
+                  <option value="assists">Assists</option>
+                  <option value="steals">Steals</option>
+                  <option value="blocks">Blocks</option>
+                  <option value="minutes_played">Minutes played</option>
+                </select>
+              </label>
+              <label>Line (optional)
+                <input name="line_value" type="number" min="0" step="0.5" placeholder="e.g. 22.5" />
+              </label>
+              <button type="submit" class="btn primary">Preview projection</button>
+            </form>
+            <p id="player-projection-status" class="muted small-text" aria-live="polite"></p>
+            <div id="player-projection-results" class="table-wrap hidden">
+              <table id="player-projections-table">
+                <thead>
+                  <tr><th>Player</th><th>Market</th><th>Projection</th><th>Over</th><th>Under</th><th>Push</th><th>History</th></tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </section>
+          <div class="model-view-tabs" aria-label="Model views">
+            <button class="model-view-tab active" data-model-view="full-season">Full Season</button>
+            <button class="model-view-tab" data-model-view="last-5">Last 5</button>
+            <button class="model-view-tab" data-model-view="last-10">Last 10</button>
+            <button class="model-view-tab" data-model-view="opponent-reaction">Opponent Reaction</button>
+          </div>
+          <p class="muted small-text market-legend">Each cell shows the model probability and captured decimal odds. Market-implied probability is margin-removed where a complete two-way or three-way price is available.</p>
+          <div id="market-board" class="market-board"></div>
+        </div>
+      </section>
+
+      <!-- TAB 1: MODEL RECOMMENDATIONS -->
+      <section id="tab-recommended" class="tab-panel">
         <div class="panel-header">
           <div>
-            <h2>Recommended Today</h2>
-            <p class="muted small-text">Top 3 highest-confidence picks per market, plus up to 3 value-screened Hail Mary picks per market.</p>
+            <h2>Model Value by Game</h2>
+            <p class="muted small-text">At most one value-first candidate per fixture. A formal recommendation requires positive expected value, positive market gap, and the configured calibration sample.</p>
           </div>
-          <div class="row-gap">
-            <span id="recommendation-page" class="pill">—</span>
-            <button id="refresh-recommendations" class="btn small">Next 4 picks</button>
+          <div class="row-gap recommendation-controls">
+            <label>Model view
+              <select id="recommendation-model-view">
+                <option value="full-season">Full Season</option>
+                <option value="last-5">Last 5</option>
+                <option value="last-10">Last 10</option>
+                <option value="opponent-reaction">Opponent Reaction</option>
+              </select>
+            </label>
+            <button id="refresh-recommendations" class="btn small">Refresh</button>
           </div>
         </div>
         <div id="recommendations-grid" class="recommendation-grid"></div>
       </section>
 
-      <!-- TAB 1: MATCHES & FORECASTS -->
-      <section id="tab-matches" class="tab-panel">
+      <!-- TAB 2: FORECAST LEDGER -->
+      <section id="tab-forecasts" class="tab-panel">
         <div class="panel-header">
-          <h2 id="forecast-panel-title">Upcoming &amp; Recent Forecasts</h2>
+          <div>
+            <h2 id="forecast-panel-title">Forecast Ledger</h2>
+            <p class="muted small-text">Chronological audit view; use Games &amp; Markets for fixture-first exploration.</p>
+          </div>
           <div class="row-gap">
             <select id="forecast-source">
               <option value="forecasts">Live Ledger</option>
               <option value="backtest_forecasts">Backtest Ledger</option>
+            </select>
+            <select id="model-view-filter" aria-label="Filter model view">
+              <option value="full-season">Full Season</option>
+              <option value="last-5">Last 5 Matches</option>
+              <option value="last-10">Last 10 Matches</option>
+              <option value="opponent-reaction">Opponent Reaction</option>
             </select>
             <select id="market-filter" aria-label="Filter market"></select>
             <select id="selection-filter" aria-label="Filter selection">
@@ -152,6 +248,25 @@
           </div>
         </div>
 
+        <section class="card mt holdout-readiness-card" aria-labelledby="holdout-readiness-title">
+          <div class="panel-header">
+            <div>
+              <h2 id="holdout-readiness-title">E0 Final Holdout Readiness</h2>
+              <p class="muted small-text">Read-only weekly checks; the worker never syncs external data or runs the holdout.</p>
+            </div>
+            <span id="holdout-readiness-badge" class="badge muted">NOT CHECKED</span>
+          </div>
+          <p id="holdout-readiness-status" class="muted small-text" aria-live="polite">
+            Readiness has not been checked in this session.
+          </p>
+          <div class="row-gap">
+            <button id="btn-check-holdout" class="btn">Check readiness now</button>
+            <button id="btn-run-holdout" class="btn primary" disabled>Run E0 holdout</button>
+            <a class="btn small" href="https://github.com/Ojukwu12/sturdy-chainsaw/actions/workflows/holdout_readiness.yml" target="_blank" rel="noopener noreferrer">Weekly worker history</a>
+          </div>
+          <ul id="holdout-readiness-details" class="readiness-details"></ul>
+        </section>
+
         <div class="two-col mt">
           <div class="card">
             <h3>Manual Team News (Append-Only)</h3>
@@ -196,12 +311,16 @@
       <!-- TAB 3: CALIBRATION & SCORING -->
       <section id="tab-calibration" class="tab-panel">
         <div class="panel-header">
-          <h2>Calibration &amp; Proper Scoring Rules</h2>
+          <div>
+            <h2>Calibration &amp; Proper Scoring Rules</h2>
+            <p class="muted small-text">Past forecasts stay immutable. Scoring appends outcomes; it does not rewrite predictions.</p>
+          </div>
           <div class="row-gap">
             <select id="cal-source">
               <option value="forecasts">Live Scored</option>
               <option value="backtest_forecasts">Backtest Scored</option>
             </select>
+            <button id="btn-score-forecasts" class="btn small">Score finished live forecasts</button>
             <button id="refresh-cal" class="btn small">Refresh</button>
           </div>
         </div>

@@ -5,6 +5,7 @@ Private, pre-match statistical forecasting engine with a **shared governance cor
 * **Football (`football_dixon_coles`):** Time-decayed Dixon–Coles MLE with analytical gradients, L2 shrinkage for promoted/low-sample teams, $\tau$ non-negativity guard, and a single normalized scoreline grid (`M=12`). Derives `1x2`, `double_chance`, `btts`, `totals`, `team_total_home/away`, `asian_handicap` (`.0`, `.25`, `.5`, `.75`), `correct_score`, and `clean_sheet_home/away`.
 * **Basketball (`basketball_rating_sim`):** Time-decayed ridge off/def rating + pace + home-court model with deterministic seeded Monte Carlo simulation including overtime loops. Derives `moneyline`, `spread`, `totals`, and `team_total_home/away`.
   Quarter winner and totals forecasts are enabled only after at least 40 imported matches contain all four quarter scores.
+* **NBA player projections:** A research-only, recency-weighted empirical baseline supports points, rebounds, assists, steals, blocks, and minutes from imported player logs. It requires at least five prior active games from the last ten, filters strictly before the fixture cutoff, and is explicitly labeled unvalidated; it is not used by the team forecast or holdout pipeline.
 * **Football period/stat markets:** First-/second-half goal totals and full-match corners totals are enabled only after at least 30 training matches contain the corresponding data. First-half corners require a separate source; the default feeds do not provide them.
 * **Hockey:** Reserved in `league_registry.sport_family` for a future dedicated plugin (e.g., `KHL`).
 
@@ -44,7 +45,7 @@ GitHub Actions requires the `DATABASE_URL` repository secret and fails before in
 
 In the Recommended view, standard market picks are ranked by predicted probability; qualifying Hail Mary picks are screened for positive expected edge and ranked by Kelly fraction derived from their stored outcome distribution. Calibration reports include the market log-loss benchmark; edge-claim eligibility also requires at least the configured minimum number of scored forecasts and CLV-bearing matches, plus a match-clustered 95% normal confidence interval for mean CLV ratio whose lower bound exceeds 1.
 
-The Recommended view displays the three highest-probability selections in each market for the selected league, plus up to three Hail Mary picks per market when they pass the low-probability, minimum-odds, and positive-edge screen.
+The Model Recommendations view groups candidates by fixture and ranks them by positive expected return and market-implied probability gap, not raw probability alone. A formal model recommendation also requires the configured calibration sample; a smaller sample is labeled provisional. Each game page shows its three configured risk slots plus the separate value-first recommendation for Full Season, Last 5, Last 10, and Opponent Reaction views.
 
 ---
 
@@ -66,13 +67,50 @@ predictor calibration --league NBA --table forecasts
 predictor score --league NBA --table backtest_forecasts
 predictor calibration --league NBA --table backtest_forecasts
 predictor backtest ES1
+predictor holdout-readiness E0    # Read-only checks plus non-persistent forecast dry-run
 predictor holdout ES1              # One-shot guard enforced via audit_log
 ```
 
+The E0 holdout-readiness check requires enough complete seasons for warmup,
+walk-forward, and holdout, verifies that the candidate season has no scheduled
+or postponed fixtures, and requires at least 80% of the median completed-match
+count from the previous three complete seasons. It dry-runs the forecasts
+without inserting forecast or audit rows. Missing historical forecast-time odds
+are reported as a warning: probability accuracy can still be evaluated, but
+value/CLV conclusions remain unassessed.
+
+The site exposes this check under **One-Click Controls**. Its E0 holdout button
+stays disabled until the live readiness check passes and the API repeats that
+check at execution time; the site cannot override the one-shot guard. A weekly
+GitHub Actions job runs the read-only check against the configured database and
+stores the JSON report as a 90-day artifact. This worker does not fetch external
+data or run the holdout. It applies idempotent schema migrations first so a
+new holdout-lock table is available before checking readiness.
+
 `import-player-stats` validates the Kaggle player-game CSV schema and streams rows
 into an append-only staging table. It preserves the source's `gameDateTimeEst`
-text as-is; these rows are not used in forecasts until their timestamp semantics
-and point-in-time availability have been verified.
+text as-is and stores a player name when the CSV includes `playerName` or
+`firstName`/`lastName`. Naive timestamps are interpreted as America/New_York by
+the experimental player projection endpoint. The endpoint accepts a player ID
+and optional market lines:
+
+```http
+POST /api/matches/{match_id}/player-projections
+Authorization: Bearer <APP_ACCESS_TOKEN>
+Content-Type: application/json
+
+{"person_id":"2544","markets":["points","rebounds"],"lines":{"points":22.5}}
+```
+
+These projections are not persisted, recommended, or included in holdout scoring.
+The current endpoint requires a caller-supplied player ID and line; it does not
+yet integrate OddsPapi or determine player availability. Minutes are reported as
+a projection, not as a confirmed sportsbook market.
+
+Live forecast probabilities are immutable. Use **Score finished live forecasts**
+to append settlements and proper-scoring results; investigate errors across
+calibration samples and adjust only future forecasts. Do not edit or replace an
+incorrect historical prediction.
 
 `reset-db` clears all application rows from the configured `DATABASE_URL`, keeps
 the schema/triggers, and reseeds leagues from `config.yaml`. It is never run by
@@ -90,4 +128,4 @@ pip install -e ".[dev]"
 pytest
 ```
 
-All tests run against an in-memory SQLite mirror with identical append-only triggers and NULL-safe unique indexes (no Docker required locally). To initialize PostgreSQL directly, apply the migrations in order: `migrations/001_initial_schema.sql`, `migrations/002_seed_registry.sql`, `migrations/003_period_and_corners_stats.sql`, then `migrations/004_player_game_statistics.sql`.
+All tests run against an in-memory SQLite mirror with identical append-only triggers and NULL-safe unique indexes (no Docker required locally). To initialize PostgreSQL directly, apply the migrations in order: `migrations/001_initial_schema.sql`, `migrations/002_seed_registry.sql`, `migrations/003_period_and_corners_stats.sql`, `migrations/004_player_game_statistics.sql`, `migrations/005_player_names.sql`, then `migrations/006_holdout_run_locks.sql`.

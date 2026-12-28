@@ -7,6 +7,7 @@ so syncing 7 seasons over remote Neon Postgres finishes in seconds inside Vercel
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -91,24 +92,62 @@ def ingest_csv_text(
     season: str,
     csv_text: str,
     source_name: str = SOURCE_NAME,
-) -> dict[str, int]:
+    source_url: str | None = None,
+    downloaded_at: datetime | None = None,
+    source_checksum: str | None = None,
+) -> dict[str, Any]:
     """Parse and idempotently bulk-ingest a football-data.co.uk CSV string."""
     cleaned_text = csv_text.lstrip("\ufeff")
     reader = csv.DictReader(io.StringIO(cleaned_text))
     parsed_rows: list[dict[str, Any]] = []
     raw_teams: set[str] = set()
     skipped = 0
+    rejected_rows: list[dict[str, Any]] = []
+    rows_read = 0
 
     for row in reader:
+        rows_read += 1
+        line_number = rows_read + 1
         home_raw = (row.get("HomeTeam") or "").strip()
         away_raw = (row.get("AwayTeam") or "").strip()
         date_raw = (row.get("Date") or "").strip()
-        if not home_raw or not away_raw or not date_raw:
-            skipped += 1
-            continue
-        ko = _parse_dt(date_raw, row.get("Time"))
+        reasons: list[str] = []
+        if not home_raw:
+            reasons.append("HomeTeam is required")
+        if not away_raw:
+            reasons.append("AwayTeam is required")
+        if not date_raw:
+            reasons.append("Date is required")
+
+        ko: datetime | None = None
+        if date_raw:
+            try:
+                ko = _parse_dt(date_raw, row.get("Time"))
+            except ValueError as exc:
+                reasons.append(str(exc))
+
         home_score = _to_int(row.get("FTHG"))
         away_score = _to_int(row.get("FTAG"))
+        if not (row.get("FTHG") or "").strip():
+            reasons.append("FTHG is required")
+        elif home_score is None:
+            reasons.append(f"FTHG must be numeric, got {row.get('FTHG')!r}")
+        if not (row.get("FTAG") or "").strip():
+            reasons.append("FTAG is required")
+        elif away_score is None:
+            reasons.append(f"FTAG must be numeric, got {row.get('FTAG')!r}")
+
+        if reasons:
+            rejected_rows.append(
+                {
+                    "line": line_number,
+                    "row": line_number - 1,
+                    "reasons": reasons,
+                }
+            )
+            skipped += 1
+            continue
+        assert ko is not None
         status = "finished" if (home_score is not None and away_score is not None) else "scheduled"
         fin_at = ko + timedelta(minutes=120) if status == "finished" else None
         raw_teams.add(home_raw)
@@ -128,8 +167,30 @@ def ingest_csv_text(
             }
         )
 
+    matchday_by_date: dict[Any, int] = {}
+    for matchday, fixture_date in enumerate(sorted({item["ko"].date() for item in parsed_rows}), start=1):
+        matchday_by_date[fixture_date] = matchday
+    for item in parsed_rows:
+        item["matchday"] = matchday_by_date[item["ko"].date()]
+
+    source_checksum = source_checksum or hashlib.sha256(cleaned_text.encode("utf-8")).hexdigest()
+    download_timestamp = ensure_utc(downloaded_at or utcnow())
+    provenance = {
+        "source_url": source_url,
+        "downloaded_at": download_timestamp.isoformat().replace("+00:00", "Z"),
+        "source_checksum_sha256": source_checksum,
+    }
+
     if not parsed_rows:
-        return {"matches_upserted": 0, "odds_inserted": 0, "skipped": skipped}
+        return {
+            "matches_upserted": 0,
+            "odds_inserted": 0,
+            "skipped": skipped,
+            "rows_read": rows_read,
+            "accepted": 0,
+            "rejected": rejected_rows,
+            "provenance": provenance,
+        }
 
     now = utcnow()
     now_param = _norm_ts(db, now)
@@ -232,7 +293,7 @@ def ingest_csv_text(
                     match_id,
                     league_code,
                     season,
-                    None,
+                    item["matchday"],
                     home_id,
                     away_id,
                     _norm_ts(db, ko),
@@ -316,6 +377,7 @@ def ingest_csv_text(
                   home_score, away_score, home_score_reg, away_score_reg, went_to_ot, updated_at
                 ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (match_id) DO UPDATE SET
+                  matchday = EXCLUDED.matchday,
                   kickoff_at = EXCLUDED.kickoff_at,
                   finished_at = COALESCE(EXCLUDED.finished_at, matches.finished_at),
                   result_ingested_at = COALESCE(EXCLUDED.result_ingested_at, matches.result_ingested_at),
@@ -334,6 +396,7 @@ def ingest_csv_text(
                   home_score, away_score, home_score_reg, away_score_reg, went_to_ot, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (match_id) DO UPDATE SET
+                  matchday = excluded.matchday,
                   kickoff_at = excluded.kickoff_at,
                   finished_at = COALESCE(excluded.finished_at, matches.finished_at),
                   result_ingested_at = COALESCE(excluded.result_ingested_at, matches.result_ingested_at),
@@ -404,6 +467,10 @@ def ingest_csv_text(
         "matches_upserted": len(match_params),
         "odds_inserted": odds_inserted,
         "skipped": skipped,
+        "rows_read": rows_read,
+        "accepted": len(parsed_rows),
+        "rejected": rejected_rows,
+        "provenance": provenance,
     }
 
 
@@ -438,7 +505,15 @@ def fetch_and_ingest_seasons(
                     if resp.status_code != 200:
                         errors.append(f"{season}: HTTP {resp.status_code}")
                         continue
-                    res = ingest_csv_text(db, league_code=league_code, season=season, csv_text=resp.text)
+                    res = ingest_csv_text(
+                        db,
+                        league_code=league_code,
+                        season=season,
+                        csv_text=resp.text,
+                        source_url=url,
+                        downloaded_at=utcnow(),
+                        source_checksum=hashlib.sha256(resp.content).hexdigest(),
+                    )
                     season_results[season] = res
                     total_matches += res["matches_upserted"]
                     total_odds += res["odds_inserted"]
@@ -451,7 +526,14 @@ def fetch_and_ingest_seasons(
             status=status,
             rows_upserted=total_matches + total_odds,
             message="; ".join(errors) if errors else f"Ingested {len(season_results)} seasons",
-            details={"seasons": season_results, "errors": errors},
+            details={
+                "seasons": season_results,
+                "errors": errors,
+                "source_files": {
+                    season: result.get("provenance")
+                    for season, result in season_results.items()
+                },
+            },
         )
         return {
             "ingestion_id": ingestion_id,

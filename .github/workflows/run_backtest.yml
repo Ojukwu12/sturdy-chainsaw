@@ -38,6 +38,8 @@ jobs:
             exit 1
           fi
       - run: pip install -e ".[postgres]"
+      - name: Apply idempotent schema migrations
+        run: predictor init-db
       - name: Execute evaluation
         run: |
           if [ "${{ github.event.inputs.mode }}" = "holdout" ]; then

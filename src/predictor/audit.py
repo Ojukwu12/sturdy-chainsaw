@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from uuid import uuid4
 
 from .db import Database
 from .ids import utcnow
@@ -90,3 +91,30 @@ def has_holdout_been_evaluated(db: Database, *, league_code: str, config_hash: s
         (league_code, config_hash),
     )
     return row is not None
+
+
+def claim_holdout_run(
+    db: Database,
+    *,
+    league_code: str,
+    config_hash: str,
+    actor: str,
+) -> str:
+    claim_id = uuid4().hex
+    result = db.execute(
+        """
+        INSERT INTO holdout_run_locks (league_code, config_hash, claim_id, started_at, actor)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (league_code, config_hash) DO NOTHING
+        """,
+        (league_code, config_hash, claim_id, utcnow(), actor),
+    )
+    if result.rowcount != 1:
+        raise RuntimeError(
+            f"A holdout is already running for {league_code} with config_hash={config_hash}."
+        )
+    return claim_id
+
+
+def release_holdout_run(db: Database, *, claim_id: str) -> None:
+    db.execute("DELETE FROM holdout_run_locks WHERE claim_id = ?", (claim_id,))

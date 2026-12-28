@@ -14,6 +14,34 @@ from predictor.services.forecast_runner import run_live_forecasts
 
 
 class TestSchemaAndImmutability(unittest.TestCase):
+    def test_live_forecasts_store_separate_model_views(self) -> None:
+        db, cfg = make_test_env()
+        seed_football_seasons(db, seasons=("2024-25",))
+        toggle_league(db, league_code="ES1", enabled=True, actor="test")
+        teams = db.fetchall("SELECT team_id FROM teams WHERE league_code = 'ES1' LIMIT 2")
+        kickoff = datetime(2026, 12, 30, 20, 0, tzinfo=timezone.utc)
+        upsert_match(
+            db,
+            league_code="ES1",
+            season="2026-27",
+            home_team_id=teams[0]["team_id"],
+            away_team_id=teams[1]["team_id"],
+            kickoff_at=kickoff,
+            status="scheduled",
+            source_name="test",
+            external_match_id="view_test_1",
+        )
+        run_live_forecasts(db, cfg, league_code="ES1", now_override=kickoff - timedelta(hours=3))
+
+        versions = {
+            row["model_version"]
+            for row in db.fetchall("SELECT model_version FROM model_runs WHERE league_code = 'ES1'")
+        }
+        self.assertIn("2.0.0", versions)
+        self.assertIn("2.0.0-last-5", versions)
+        self.assertIn("2.0.0-last-10", versions)
+        self.assertIn("2.0.0-opponent-reaction", versions)
+
     def test_pre_seeded_leagues_include_football_and_basketball(self) -> None:
         db, _cfg = make_test_env()
         rows = db.fetchall("SELECT league_code, sport_family, enabled FROM league_registry ORDER BY league_code")
@@ -62,6 +90,9 @@ class TestSchemaAndImmutability(unittest.TestCase):
                 db.execute(f"DELETE FROM {table}")
             with self.assertRaises(sqlite3.IntegrityError):
                 db.execute(f"UPDATE {table} SET {pk_col} = {pk_col}")
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            db.execute("UPDATE forecasts SET probability = 0.01")
 
     def test_odds_null_line_deduplication(self) -> None:
         db, _cfg = make_test_env()
