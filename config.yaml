@@ -16,6 +16,12 @@ clv:
   primary_benchmark: "pinnacle"
   fallback_benchmark: "market_avg"
 
+recommendations:
+  longshot_max_probability: 0.20
+  longshot_min_odds: 5.0
+  longshot_min_edge: 0.05
+  max_longshots: 4
+
 team_news:
   # Quantitative adjustment is opt-in and bounded to prevent manual overreaction.
   use_team_news_adjustments: true

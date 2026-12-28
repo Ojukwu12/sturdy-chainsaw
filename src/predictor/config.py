@@ -92,7 +92,14 @@ def load_config(path: str | Path | None = None) -> AppConfig:
 
 
 def get_database_url() -> str:
-    return os.getenv("DATABASE_URL", "sqlite:///./predictor_dev.db")
+    database_url = os.getenv("DATABASE_URL", "").strip()
+    if database_url:
+        return database_url
+    if os.getenv("GITHUB_ACTIONS", "").lower() == "true":
+        raise RuntimeError(
+            "DATABASE_URL is required in GitHub Actions; configure the DATABASE_URL repository secret."
+        )
+    return "sqlite:///./predictor_dev.db"
 
 
 def get_access_token() -> str:

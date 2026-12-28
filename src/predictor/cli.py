@@ -11,6 +11,7 @@ from .audit import toggle_league
 from .config import load_config
 from .db import Database
 from .ingestion.basketball_csv import ingest_basketball_csv_text
+from .ingestion.player_statistics import ingest_player_statistics_csv
 from .scoring.engine import compute_calibration_summary, score_forecasts
 from .services.actions import (
     action_fetch_odds,
@@ -31,6 +32,17 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("init-db", help="Apply schema migrations and seed league_registry")
+
+    p_reset = sub.add_parser(
+        "reset-db",
+        help="Irreversibly clear application data and reseed leagues (manual one-time operation)",
+    )
+    p_reset.add_argument(
+        "--confirm",
+        required=True,
+        choices=["DELETE-ALL-APP-DATA"],
+        help="Required confirmation token; this deletes all application rows in DATABASE_URL",
+    )
 
     p_tog = sub.add_parser("toggle", help="Enable or disable a league forward-only")
     p_tog.add_argument("league_code")
@@ -57,6 +69,13 @@ def main(argv: list[str] | None = None) -> int:
     p_csv = sub.add_parser("import-basketball-csv", help="Import historical basketball CSV file")
     p_csv.add_argument("league_code")
     p_csv.add_argument("path")
+
+    p_player_stats = sub.add_parser(
+        "import-player-stats",
+        help="Validate and import a player-game statistics CSV without using it in forecasts",
+    )
+    p_player_stats.add_argument("league_code")
+    p_player_stats.add_argument("path")
 
     p_fc = sub.add_parser("forecast", help="Run live pre-match forecasts")
     p_fc.add_argument("league_code")
@@ -86,6 +105,8 @@ def main(argv: list[str] | None = None) -> int:
         db.init_schema()
         seeded = db.seed_leagues_from_config(cfg)
         _print({"status": "ok", "dialect": db.dialect, "config_hash": cfg.config_hash, "leagues_seeded": seeded})
+    elif args.cmd == "reset-db":
+        _print(db.reset_app_data(cfg))
     elif args.cmd == "toggle":
         if args.enable == args.disable:
             raise SystemExit("Pass exactly one of --enable or --disable")
@@ -101,6 +122,15 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "import-basketball-csv":
         text = Path(args.path).read_text(encoding="utf-8")
         _print(ingest_basketball_csv_text(db, league_code=args.league_code, csv_text=text))
+    elif args.cmd == "import-player-stats":
+        with Path(args.path).open("r", encoding="utf-8-sig", newline="") as csv_file:
+            _print(
+                ingest_player_statistics_csv(
+                    db,
+                    league_code=args.league_code,
+                    csv_file=csv_file,
+                )
+            )
     elif args.cmd == "forecast":
         _print(run_live_forecasts(db, cfg, league_code=args.league_code))
     elif args.cmd == "score":

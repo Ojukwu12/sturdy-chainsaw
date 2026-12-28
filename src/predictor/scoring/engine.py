@@ -252,9 +252,10 @@ def compute_calibration_summary(
 
     rows = db.fetchall(
         f"""
-        SELECT f.probability, f.market, f.league_code, f.price_status,
+        SELECT f.probability, f.market, f.league_code, f.match_id, f.price_status,
                s.outcome_realized, s.brier_component, s.log_loss_component,
-               s.rps_component, s.fair_prob_primary, s.clv_odds_ratio, s.clv_fair_edge
+               s.settlement_status, s.rps_component, s.fair_prob_primary,
+               s.clv_odds_ratio, s.clv_fair_edge
         FROM {table} f
         JOIN {score_table} s ON s.forecast_id = f.forecast_id
         WHERE {' AND '.join(where)}
@@ -273,6 +274,26 @@ def compute_calibration_summary(
         for r in rows
         if r["fair_prob_primary"] is not None and r["outcome_realized"] is not None
     ]
+    bench_log_loss_vals = [
+        log_loss_component(float(r["fair_prob_primary"]), float(r["outcome_realized"]))
+        for r in rows
+        if r["fair_prob_primary"] is not None and r["outcome_realized"] is not None
+    ]
+
+    clv_by_match: dict[str, list[float]] = {}
+    for row in rows:
+        ratio = row["clv_odds_ratio"]
+        if ratio is not None and float(ratio) > 0.0:
+            clv_by_match.setdefault(str(row["match_id"]), []).append(float(ratio))
+    clv_match_means = [sum(values) / len(values) for values in clv_by_match.values()]
+    clv_ci: tuple[float, float] | None = None
+    if len(clv_match_means) >= 2:
+        match_mean = sum(clv_match_means) / len(clv_match_means)
+        variance = sum((value - match_mean) ** 2 for value in clv_match_means) / (
+            len(clv_match_means) - 1
+        )
+        margin = 1.96 * math.sqrt(variance / len(clv_match_means))
+        clv_ci = (match_mean - margin, match_mean + margin)
 
     bands: list[dict[str, Any]] = []
     for i in range(len(edges) - 1):
@@ -294,12 +315,15 @@ def compute_calibration_summary(
                     "sufficient_sample": False,
                     "pred_mean": None,
                     "hit_rate": None,
+                    "win_rate": None,
+                    "full_wins": 0,
                     "gap": None,
                 }
             )
             continue
         p_mean = sum(float(r["probability"]) for r in bucket) / bn
         h_rate = sum(float(r["outcome_realized"]) for r in bucket) / bn
+        full_wins = sum(r["settlement_status"] == "win" for r in bucket)
         bands.append(
             {
                 "bin": f"[{lo:.2f}, {hi:.2f}{']' if is_last else ')'}",
@@ -309,6 +333,8 @@ def compute_calibration_summary(
                 "sufficient_sample": bn >= min_band_n,
                 "pred_mean": round(p_mean, 4),
                 "hit_rate": round(h_rate, 4),
+                "win_rate": round(full_wins / bn, 4),
+                "full_wins": full_wins,
                 "gap": round(h_rate - p_mean, 4),
             }
         )
@@ -316,18 +342,37 @@ def compute_calibration_summary(
     def _avg(vals: list[float]) -> float | None:
         return round(sum(vals) / len(vals), 5) if vals else None
 
+    edge_claim_reasons: list[str] = []
+    if n < min_edge_n:
+        edge_claim_reasons.append("too_few_scored_forecasts")
+    if len(clv_match_means) < min_edge_n:
+        edge_claim_reasons.append("too_few_matches_with_clv")
+    if clv_ci is None or clv_ci[0] <= 1.0:
+        edge_claim_reasons.append("clv_not_significantly_above_one")
+
     return {
         "source_table": table,
         "n_scored": n,
         "min_sample_for_edge_claim": min_edge_n,
-        "edge_claim_eligible": n >= min_edge_n,
+        "edge_claim_eligible": not edge_claim_reasons,
+        "edge_claim_reasons": edge_claim_reasons,
         "min_calibration_band_n": min_band_n,
         "mean_brier": _avg(brier_vals),
         "benchmark_brier": _avg(bench_brier_vals),
         "mean_log_loss": _avg(ll_vals),
+        "benchmark_log_loss": _avg(bench_log_loss_vals),
         "mean_rps_1x2": _avg(rps_vals),
         "mean_clv_odds_ratio": _avg(clv_vals),
+        "clv_odds_ratio_ci95": (
+            {
+                "lower": round(clv_ci[0], 5),
+                "upper": round(clv_ci[1], 5),
+            }
+            if clv_ci is not None
+            else None
+        ),
         "mean_clv_fair_edge": _avg(edge_vals),
         "n_with_clv": len(clv_vals),
+        "n_matches_with_clv": len(clv_match_means),
         "bands": bands,
     }

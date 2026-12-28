@@ -290,30 +290,44 @@
     const params = new URLSearchParams({ source_table: src });
     if (state.selectedLeague) params.set("league_code", state.selectedLeague);
     const data = await api(`/api/calibration?${params}`);
+    const clvCi = data.clv_odds_ratio_ci95;
+    const asPercent = (value) =>
+      value === null || value === undefined ? "—" : `${(Number(value) * 100).toFixed(1)}%`;
     $("#cal-summary").innerHTML = `
       <div class="stat-card"><span class="stat-label">Scored (n)</span><strong>${data.n_scored}</strong></div>
       <div class="stat-card"><span class="stat-label">Brier / Bench</span><strong>${fmt(data.mean_brier, 4)} / ${fmt(data.benchmark_brier, 4)}</strong></div>
-      <div class="stat-card"><span class="stat-label">Log Loss / RPS</span><strong>${fmt(data.mean_log_loss, 4)} / ${fmt(data.mean_rps_1x2, 4)}</strong></div>
-      <div class="stat-card"><span class="stat-label">CLV Ratio / Gate</span><strong>${fmt(data.mean_clv_odds_ratio, 4)} · ${
-      data.edge_claim_eligible ? "ELIGIBLE" : `${data.n_scored}/${data.min_sample_for_edge_claim}`
-    }</strong></div>
+      <div class="stat-card"><span class="stat-label">Log Loss / Bench / RPS</span><strong>${fmt(data.mean_log_loss, 4)} / ${fmt(data.benchmark_log_loss, 4)} / ${fmt(data.mean_rps_1x2, 4)}</strong></div>
+      <div class="stat-card">
+        <span class="stat-label">CLV Ratio (95% CI)</span>
+        <strong>${fmt(data.mean_clv_odds_ratio, 4)} · ${clvCi ? `${fmt(clvCi.lower, 4)}–${fmt(clvCi.upper, 4)}` : "—"}</strong>
+        <span class="muted small-text">${data.n_matches_with_clv}/${data.min_sample_for_edge_claim} matches · ${
+          data.edge_claim_eligible ? "ELIGIBLE" : data.edge_claim_reasons.join(", ")
+        }</span>
+      </div>
     `;
     const tbody = $("#cal-table tbody");
     tbody.innerHTML = data.bands
       .map(
-        (b) => `
+        (b) => {
+          const binEnd = b.bin.endsWith("]") ? "]" : ")";
+          const gap = b.gap === null || b.gap === undefined
+            ? "—"
+            : `${(Number(b.gap) * 100).toFixed(1)} pp`;
+          return `
       <tr>
-        <td class="mono">${b.bin}</td>
+        <td class="mono">[${asPercent(b.low)}, ${asPercent(b.high)}${binEnd}</td>
         <td class="mono">${b.n}</td>
-        <td class="mono">${fmt(b.pred_mean, 4)}</td>
-        <td class="mono">${fmt(b.hit_rate, 4)}</td>
-        <td class="mono">${fmt(b.gap, 4)}</td>
+        <td class="mono">${asPercent(b.pred_mean)}</td>
+        <td class="mono">${asPercent(b.hit_rate)}</td>
+        <td class="mono">${asPercent(b.win_rate)}</td>
+        <td class="mono">${gap}</td>
         <td>${
           b.sufficient_sample
             ? '<span class="badge ok">n ≥ ' + data.min_calibration_band_n + "</span>"
             : '<span class="badge warn">low n</span>'
         }</td>
       </tr>`
+        }
       )
       .join("");
   }

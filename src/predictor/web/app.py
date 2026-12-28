@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -90,6 +91,94 @@ def _parse_json_field(val: Any) -> Any:
         except Exception:
             return val
     return val
+
+
+def _recommendation_edge(row: dict[str, Any], odds: float) -> float | None:
+    outcome_fields = ("prob_win", "prob_half_win", "prob_push", "prob_half_loss", "prob_loss")
+    values = [row.get(field) for field in outcome_fields]
+    if all(value is not None for value in values):
+        probabilities = [float(value) for value in values if value is not None]
+        if (
+            all(math.isfinite(value) and 0.0 <= value <= 1.0 for value in probabilities)
+            and abs(sum(probabilities) - 1.0) <= 1e-4
+        ):
+            win, half_win, push, half_loss, loss = probabilities
+            return sum(
+                probability * payout
+                for probability, payout in (
+                    (win, odds - 1.0),
+                    (half_win, (odds - 1.0) * 0.5),
+                    (push, 0.0),
+                    (half_loss, -0.5),
+                    (loss, -1.0),
+                )
+            )
+
+    probability = float(row["probability"])
+    if not math.isfinite(probability) or not 0.0 <= probability <= 1.0:
+        return None
+    return probability * odds - 1.0
+
+
+def _kelly_fraction(row: dict[str, Any], odds: float) -> float | None:
+    if not math.isfinite(odds) or odds <= 1.0:
+        return None
+
+    outcome_fields = ("prob_win", "prob_half_win", "prob_push", "prob_half_loss", "prob_loss")
+    values = [row.get(field) for field in outcome_fields]
+    if all(value is not None for value in values):
+        probabilities = [float(value) for value in values if value is not None]
+        if (
+            all(math.isfinite(value) and 0.0 <= value <= 1.0 for value in probabilities)
+            and abs(sum(probabilities) - 1.0) <= 1e-4
+        ):
+            win, half_win, push, half_loss, loss = probabilities
+            outcomes = (
+                (win, odds - 1.0),
+                (half_win, (odds - 1.0) * 0.5),
+                (push, 0.0),
+                (half_loss, -0.5),
+                (loss, -1.0),
+            )
+        else:
+            outcomes = ()
+    else:
+        outcomes = ()
+
+    if not outcomes:
+        probability = float(row["probability"])
+        if not math.isfinite(probability) or not 0.0 <= probability <= 1.0:
+            return None
+        outcomes = ((probability, odds - 1.0), (1.0 - probability, -1.0))
+
+    def derivative(fraction: float) -> float:
+        return sum(
+            probability * payout / (1.0 + fraction * payout)
+            for probability, payout in outcomes
+            if probability > 0.0
+        )
+
+    if derivative(0.0) <= 0.0:
+        return 0.0
+
+    low, high = 0.0, 1.0 - 1e-12
+    for _ in range(80):
+        fraction = (low + high) / 2.0
+        if derivative(fraction) > 0.0:
+            low = fraction
+        else:
+            high = fraction
+    return (low + high) / 2.0
+
+
+def _recommendation_rank_key(item: dict[str, Any]) -> tuple[bool, float, float, str]:
+    rank_score = item.get("_rank_score")
+    return (
+        rank_score is None,
+        -(float(rank_score) if rank_score is not None else 0.0),
+        -float(item["probability"]),
+        str(item["kickoff_at"]),
+    )
 
 
 def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> FastAPI:
@@ -307,6 +396,7 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
         limit: int = Query(default=4, ge=1, le=20),
         _actor: str = Depends(require_auth),
         database: Database = Depends(get_db),
+        config: AppConfig = Depends(get_cfg),
     ) -> list[dict[str, Any]]:
         where = ["f.league_code = lr.league_code", "m.status = 'scheduled'", "m.kickoff_at > f.generated_at"]
         params: list[Any] = []
@@ -340,52 +430,49 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
             params,
         )
 
+        recommendations_cfg = config.raw["recommendations"]
+        longshot_max_probability = float(recommendations_cfg["longshot_max_probability"])
+        longshot_min_odds = float(recommendations_cfg["longshot_min_odds"])
+        longshot_min_edge = float(recommendations_cfg["longshot_min_edge"])
+        max_longshots = max(0, min(int(recommendations_cfg["max_longshots"]), limit))
+
         best_by_match: dict[str, dict[str, Any]] = {}
         for row in rows:
             probability = float(row["probability"])
             odds = row.get("odds_at_forecast")
-            edge = None
-            if odds is not None:
-                edge = probability * float(odds) - 1.0
+            edge = _recommendation_edge(row, float(odds)) if odds is not None else None
             candidate = dict(row)
             candidate["edge"] = edge
+            candidate["_rank_score"] = (
+                _kelly_fraction(row, float(odds)) if odds is not None else None
+            )
             candidate["drivers_json"] = _parse_json_field(candidate.get("drivers_json"))
 
             current = best_by_match.get(row["match_id"])
-            if current is None:
-                best_by_match[row["match_id"]] = candidate
-                continue
-            candidate_score = (edge if edge is not None else probability - 0.5)
-            current_score = (current["edge"] if current["edge"] is not None else current["probability"] - 0.5)
-            if candidate_score > current_score:
+            if current is None or _recommendation_rank_key(candidate) < _recommendation_rank_key(current):
                 best_by_match[row["match_id"]] = candidate
 
-        standard_picks = sorted(
-            best_by_match.values(),
-            key=lambda item: (
-                -1 if item["edge"] is not None else 0,
-                -(item["edge"] if item["edge"] is not None else float(item["probability"])),
-                item["kickoff_at"],
-            ),
-        )
+        standard_picks = sorted(best_by_match.values(), key=_recommendation_rank_key)
         longshots_by_id: dict[str, dict[str, Any]] = {}
         for row in rows:
             odds = row.get("odds_at_forecast")
             probability = float(row["probability"])
-            if odds is None or probability > 0.20 or float(odds) < 5.0:
+            if (
+                odds is None
+                or probability > longshot_max_probability
+                or float(odds) < longshot_min_odds
+            ):
                 continue
-            edge = probability * float(odds) - 1.0
-            if edge < 0.05:
+            edge = _recommendation_edge(row, float(odds))
+            if edge is None or edge < longshot_min_edge:
                 continue
             candidate = dict(row)
             candidate["edge"] = edge
+            candidate["_rank_score"] = _kelly_fraction(row, float(odds))
             candidate["recommendation_type"] = "longshot"
             candidate["drivers_json"] = _parse_json_field(candidate.get("drivers_json"))
             longshots_by_id[str(candidate["forecast_id"])] = candidate
-        longshots = sorted(
-            longshots_by_id.values(),
-            key=lambda item: (-float(item["edge"]), item["kickoff_at"]),
-        )[:4]
+        longshots = sorted(longshots_by_id.values(), key=_recommendation_rank_key)[:max_longshots]
 
         longshot_matches = {item["match_id"] for item in longshots}
         standard_picks = [
@@ -394,7 +481,10 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
         standard_picks = standard_picks[: max(0, limit - len(longshots))]
         for item in standard_picks:
             item["recommendation_type"] = "model_pick"
-        return standard_picks + longshots
+        recommendations = standard_picks + longshots
+        for item in recommendations:
+            item.pop("_rank_score", None)
+        return recommendations
 
     @app.get("/api/calibration")
     def get_calibration(

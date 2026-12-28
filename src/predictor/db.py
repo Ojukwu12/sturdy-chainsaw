@@ -1,7 +1,7 @@
 """Database abstraction supporting PostgreSQL 15+ (Neon/Vercel) and SQLite test mirror.
 
 Both backends enforce:
-- append-only immutability triggers on forecasts, backtest_forecasts, audit_log, team_news_events
+- append-only immutability triggers on forecasts, backtest_forecasts, audit_log, team_news_events, player_game_statistics
 - NULL-safe uniqueness on odds_snapshots, forecasts, backtest_forecasts
 - normalized parameter placeholders (? internally, translated to %s on PostgreSQL)
 """
@@ -314,6 +314,52 @@ CREATE TABLE IF NOT EXISTS api_quota_log (
   recorded_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
+CREATE TABLE IF NOT EXISTS player_game_statistics (
+  league_code          TEXT NOT NULL REFERENCES league_registry(league_code),
+  person_id            TEXT NOT NULL,
+  game_id              TEXT NOT NULL,
+  player_team_id       TEXT NOT NULL,
+  opponent_team_id     TEXT NOT NULL,
+  game_datetime_est    TEXT NOT NULL,
+  game_type            TEXT NOT NULL,
+  num_minutes          REAL,
+  points               INTEGER,
+  assists              INTEGER,
+  blocks               INTEGER,
+  steals               INTEGER,
+  field_goals_attempted INTEGER,
+  field_goals_made     INTEGER,
+  field_goals_pct      REAL,
+  threes_attempted     INTEGER,
+  threes_made          INTEGER,
+  threes_pct           REAL,
+  free_throws_attempted INTEGER,
+  free_throws_made     INTEGER,
+  free_throws_pct      REAL,
+  rebounds_defensive   INTEGER,
+  rebounds_offensive   INTEGER,
+  rebounds_total       INTEGER,
+  fouls_personal       INTEGER,
+  turnovers            INTEGER,
+  plus_minus_points    INTEGER,
+  PRIMARY KEY (league_code, person_id, game_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_player_stats_game ON player_game_statistics (league_code, game_id);
+CREATE INDEX IF NOT EXISTS idx_player_stats_team_date ON player_game_statistics (league_code, player_team_id, game_datetime_est);
+
+CREATE TRIGGER IF NOT EXISTS trg_player_stats_no_update
+BEFORE UPDATE ON player_game_statistics
+BEGIN
+  SELECT RAISE(ABORT, 'Table player_game_statistics is append-only; updates and deletes are forbidden');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_player_stats_no_delete
+BEFORE DELETE ON player_game_statistics
+BEGIN
+  SELECT RAISE(ABORT, 'Table player_game_statistics is append-only; updates and deletes are forbidden');
+END;
+
 CREATE TRIGGER IF NOT EXISTS trg_forecasts_no_update
 BEFORE UPDATE ON forecasts
 BEGIN
@@ -363,12 +409,49 @@ BEGIN
 END;
 """
 
+APP_DATA_DELETE_ORDER = (
+    "forecast_scores",
+    "backtest_forecast_scores",
+    "forecasts",
+    "backtest_forecasts",
+    "team_news_events",
+    "player_game_statistics",
+    "odds_snapshots",
+    "match_source_ids",
+    "audit_log",
+    "ingestion_runs",
+    "api_quota_log",
+    "model_runs",
+    "matches",
+    "team_aliases",
+    "teams",
+    "league_registry",
+)
+
+SQLITE_APPEND_ONLY_TABLES = (
+    ("forecasts", "trg_forecasts_no_update", "trg_forecasts_no_delete"),
+    ("backtest_forecasts", "trg_bt_forecasts_no_update", "trg_bt_forecasts_no_delete"),
+    ("audit_log", "trg_audit_no_update", "trg_audit_no_delete"),
+    ("team_news_events", "trg_team_news_no_update", "trg_team_news_no_delete"),
+    ("player_game_statistics", "trg_player_stats_no_update", "trg_player_stats_no_delete"),
+)
+
+POSTGRES_APPEND_ONLY_TABLES = (
+    ("forecasts", "trg_forecasts_no_update", "trg_forecasts_no_truncate"),
+    ("backtest_forecasts", "trg_backtest_forecasts_no_update", "trg_backtest_forecasts_no_truncate"),
+    ("audit_log", "trg_audit_no_update", "trg_audit_no_truncate"),
+    ("team_news_events", "trg_team_news_no_update", "trg_team_news_no_truncate"),
+    ("player_game_statistics", "trg_player_game_statistics_no_update", "trg_player_game_statistics_no_truncate"),
+)
+
 
 class Database:
     """Thin, explicit SQL wrapper for PostgreSQL (psycopg3) and SQLite."""
 
     def __init__(self, url: str | None = None) -> None:
-        self.url = url or get_database_url()
+        self.url = get_database_url() if url is None else url.strip()
+        if not self.url:
+            raise ValueError("Database URL must not be empty")
         self.is_postgres = self.url.startswith("postgres://") or self.url.startswith("postgresql://")
         self.is_sqlite = self.url.startswith("sqlite:")
         if not (self.is_postgres or self.is_sqlite):
@@ -449,6 +532,19 @@ class Database:
         with self.connect() as c:
             return c.execute(q, norm)
 
+    def executemany(
+        self,
+        sql: str,
+        params: Sequence[Sequence[Any]],
+        conn: Any | None = None,
+    ) -> Any:
+        q = self._translate_sql(sql)
+        normalized = [tuple(self._normalize_param(value) for value in row) for row in params]
+        if conn is not None:
+            return conn.executemany(q, normalized)
+        with self.connect() as c:
+            return c.executemany(q, normalized)
+
     def fetchall(self, sql: str, params: Sequence[Any] = (), conn: Any | None = None) -> list[dict[str, Any]]:
         q = self._translate_sql(sql)
         norm = tuple(self._normalize_param(p) for p in params)
@@ -507,42 +603,117 @@ class Database:
 
     def seed_leagues_from_config(self, cfg: AppConfig) -> int:
         """Idempotently seed league_registry rows from config.yaml."""
-        count = 0
         with self.connect() as conn:
-            for lg in cfg.raw.get("leagues", []):
-                sport_cfg = cfg.sport(lg["sport_family"])
-                ext_json = json.dumps(lg.get("external_codes", {}), sort_keys=True)
-                existing = self.fetchone(
-                    "SELECT league_code FROM league_registry WHERE league_code = ?",
-                    (lg["league_code"],),
+            return self._seed_leagues_from_config(cfg, conn)
+
+    def reset_app_data(self, cfg: AppConfig) -> dict[str, Any]:
+        """Clear application rows, reseed leagues, and restore append-only triggers atomically."""
+        self.init_schema()
+        deleted: dict[str, int] = {}
+        with self.connect() as conn:
+            if self.is_sqlite:
+                conn.execute("BEGIN IMMEDIATE")
+            self._drop_append_only_triggers(conn)
+            for table in APP_DATA_DELETE_ORDER:
+                cursor = self.execute(f"DELETE FROM {table}", conn=conn)
+                deleted[table] = max(0, int(cursor.rowcount))
+            seeded = self._seed_leagues_from_config(cfg, conn)
+            self._create_append_only_triggers(conn)
+        return {
+            "status": "reset",
+            "dialect": self.dialect,
+            "rows_deleted": deleted,
+            "leagues_seeded": seeded,
+        }
+
+    def _seed_leagues_from_config(self, cfg: AppConfig, conn: Any) -> int:
+        count = 0
+        for lg in cfg.raw.get("leagues", []):
+            sport_cfg = cfg.sport(lg["sport_family"])
+            ext_json = json.dumps(lg.get("external_codes", {}), sort_keys=True)
+            existing = self.fetchone(
+                "SELECT league_code FROM league_registry WHERE league_code = ?",
+                (lg["league_code"],),
+                conn=conn,
+            )
+            if existing is None:
+                self.execute(
+                    """
+                    INSERT INTO league_registry (
+                      league_code, name, sport_family, model_plugin, refit_mode,
+                      refit_step, news_cutoff_min, max_snapshot_age_min, enabled,
+                      config_hash, external_codes_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        lg["league_code"],
+                        lg["name"],
+                        lg["sport_family"],
+                        lg["model_plugin"],
+                        lg["refit_mode"],
+                        lg.get("refit_step"),
+                        int(lg.get("news_cutoff_min", sport_cfg["news_cutoff_min"])),
+                        int(cfg.governance["max_snapshot_age_min"]),
+                        bool(lg.get("enabled", False)),
+                        cfg.config_hash,
+                        ext_json,
+                    ),
                     conn=conn,
                 )
-                if existing is None:
-                    self.execute(
-                        """
-                        INSERT INTO league_registry (
-                          league_code, name, sport_family, model_plugin, refit_mode,
-                          refit_step, news_cutoff_min, max_snapshot_age_min, enabled,
-                          config_hash, external_codes_json
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            lg["league_code"],
-                            lg["name"],
-                            lg["sport_family"],
-                            lg["model_plugin"],
-                            lg["refit_mode"],
-                            lg.get("refit_step"),
-                            int(lg.get("news_cutoff_min", sport_cfg["news_cutoff_min"])),
-                            int(cfg.governance["max_snapshot_age_min"]),
-                            bool(lg.get("enabled", False)),
-                            cfg.config_hash,
-                            ext_json,
-                        ),
-                        conn=conn,
-                    )
-                    count += 1
+                count += 1
         return count
+
+    def _drop_append_only_triggers(self, conn: Any) -> None:
+        if self.is_sqlite:
+            for trigger_spec in SQLITE_APPEND_ONLY_TABLES:
+                self.execute(f"DROP TRIGGER IF EXISTS {trigger_spec[1]}", conn=conn)
+                self.execute(f"DROP TRIGGER IF EXISTS {trigger_spec[2]}", conn=conn)
+            return
+
+        for table, update_delete_trigger, truncate_trigger in POSTGRES_APPEND_ONLY_TABLES:
+            self.execute(f"DROP TRIGGER IF EXISTS {update_delete_trigger} ON {table}", conn=conn)
+            self.execute(f"DROP TRIGGER IF EXISTS {truncate_trigger} ON {table}", conn=conn)
+
+    def _create_append_only_triggers(self, conn: Any) -> None:
+        if self.is_sqlite:
+            for table, update_trigger, delete_trigger in SQLITE_APPEND_ONLY_TABLES:
+                self.execute(
+                    f"""
+                    CREATE TRIGGER {update_trigger} BEFORE UPDATE ON {table}
+                    BEGIN
+                      SELECT RAISE(ABORT, 'Table {table} is append-only; updates and deletes are forbidden');
+                    END
+                    """,
+                    conn=conn,
+                )
+                self.execute(
+                    f"""
+                    CREATE TRIGGER {delete_trigger} BEFORE DELETE ON {table}
+                    BEGIN
+                      SELECT RAISE(ABORT, 'Table {table} is append-only; updates and deletes are forbidden');
+                    END
+                    """,
+                    conn=conn,
+                )
+            return
+
+        for table, update_delete_trigger, truncate_trigger in POSTGRES_APPEND_ONLY_TABLES:
+            self.execute(
+                f"""
+                CREATE TRIGGER {update_delete_trigger}
+                BEFORE UPDATE OR DELETE ON {table}
+                FOR EACH ROW EXECUTE FUNCTION prevent_mutation()
+                """,
+                conn=conn,
+            )
+            self.execute(
+                f"""
+                CREATE TRIGGER {truncate_trigger}
+                BEFORE TRUNCATE ON {table}
+                FOR EACH STATEMENT EXECUTE FUNCTION prevent_mutation()
+                """,
+                conn=conn,
+            )
 
     def close(self) -> None:
         if self._memory_conn is not None:

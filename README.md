@@ -40,24 +40,46 @@ Pre-seeded leagues (disabled initially, toggled forward-only via UI/CLI):
 
 NBA fixture sync is intentionally limited to a recent/upcoming window for the free API rate limit. Import historical NBA CSV seasons for walk-forward backtests; include `home_q1,away_q1,...,home_q4,away_q4` to train quarter markets. Re-sync football history after applying migration 003 to ingest halftime goals and full-match corners from available CSV columns.
 
+GitHub Actions requires the `DATABASE_URL` repository secret and fails before installing or running jobs if it is missing. Local runs still default to SQLite when `DATABASE_URL` is unset.
+
+Recommendation cards retain expected net return as the displayed edge, but rank priced picks by the Kelly fraction derived from their stored outcome distribution. Calibration reports include the market log-loss benchmark; edge-claim eligibility also requires at least the configured minimum number of scored forecasts and CLV-bearing matches, plus a match-clustered 95% normal confidence interval for mean CLV ratio whose lower bound exceeds 1.
+
 ---
 
 ## CLI Reference
 
 ```bash
 predictor init-db
+predictor reset-db --confirm DELETE-ALL-APP-DATA  # Irreversible; run manually once with app/jobs stopped
 predictor toggle ES1 --enable --reason "Start La Liga"
 predictor sync-history ES1 --seasons 7
 predictor sync-fixtures ES1
 predictor preview-odds ES1
 predictor fetch-odds ES1
 predictor import-basketball-csv NBA ./nba_history.csv
+predictor import-player-stats NBA ./PlayerStatistics.csv
 predictor forecast ES1
-predictor score --league ES1
-predictor calibration --league ES1 --table forecasts
+predictor score --league NBA --table forecasts
+predictor calibration --league NBA --table forecasts
+predictor score --league NBA --table backtest_forecasts
+predictor calibration --league NBA --table backtest_forecasts
 predictor backtest ES1
 predictor holdout ES1              # One-shot guard enforced via audit_log
 ```
+
+`import-player-stats` validates the Kaggle player-game CSV schema and streams rows
+into an append-only staging table. It preserves the source's `gameDateTimeEst`
+text as-is; these rows are not used in forecasts until their timestamp semantics
+and point-in-time availability have been verified.
+
+`reset-db` clears all application rows from the configured `DATABASE_URL`, keeps
+the schema/triggers, and reseeds leagues from `config.yaml`. It is never run by
+application startup; run it only when the app and scheduled jobs are stopped.
+For win-rate calibration, score completed live forecasts with `predictor score
+--league NBA --table forecasts`, then select **Live Scored** in the calibration
+view. The same view's **Backtest Scored** source reports the backtest bands.
+Bands show full-win rate as well as mean settlement outcome; half wins/losses
+affect the latter, while pushes and voids are excluded from scored outcomes.
 
 ## Running Automated Tests
 
@@ -66,4 +88,4 @@ pip install -e ".[dev]"
 pytest
 ```
 
-All tests run against an in-memory SQLite mirror with identical append-only triggers and NULL-safe unique indexes (no Docker required locally). To initialize PostgreSQL directly, apply the migrations in order: `migrations/001_initial_schema.sql`, `migrations/002_seed_registry.sql`, then `migrations/003_period_and_corners_stats.sql`.
+All tests run against an in-memory SQLite mirror with identical append-only triggers and NULL-safe unique indexes (no Docker required locally). To initialize PostgreSQL directly, apply the migrations in order: `migrations/001_initial_schema.sql`, `migrations/002_seed_registry.sql`, `migrations/003_period_and_corners_stats.sql`, then `migrations/004_player_game_statistics.sql`.
