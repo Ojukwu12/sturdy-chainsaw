@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import csv
 import io
+import time
 from datetime import datetime, timedelta, timezone
+
+from psycopg import OperationalError
 
 from ..db import Database
 from .base import insert_odds_snapshot, resolve_or_create_team, upsert_match
@@ -12,20 +15,19 @@ from .base import insert_odds_snapshot, resolve_or_create_team, upsert_match
 SOURCE_NAME = "basketball_csv"
 
 
-def ingest_basketball_csv_text(
+def _ingest_basketball_batch(
     db: Database,
     *,
     league_code: str,
-    csv_text: str,
-    source_name: str = SOURCE_NAME,
+    rows: list[dict[str, str | None]],
+    source_name: str,
+    match_window_hours: int,
 ) -> dict[str, int]:
-    """Ingest CSV with columns: date,season,home_team,away_team,home_score,away_score[,went_to_ot,ml_home,ml_away,spread_line,spread_home_odds,spread_away_odds,total_line,over_odds,under_odds]."""
-    reader = csv.DictReader(io.StringIO(csv_text.lstrip("\ufeff")))
     matches_upserted = 0
     odds_inserted = 0
 
     with db.connect() as conn:
-        for row in reader:
+        for row in rows:
             date_raw = (row.get("date") or "").strip()
             home_raw = (row.get("home_team") or "").strip()
             away_raw = (row.get("away_team") or "").strip()
@@ -83,6 +85,7 @@ def ingest_basketball_csv_text(
                 went_to_ot=went_to_ot,
                 finished_at=fin_at,
                 result_ingested_at=fin_at,
+                match_window_hours=match_window_hours,
                 conn=conn,
             )
             if any(value is not None for value in quarter_scores.values()):
@@ -130,5 +133,91 @@ def ingest_basketball_csv_text(
                     conn=conn,
                 ):
                     odds_inserted += 1
+
+    return {"matches_upserted": matches_upserted, "odds_inserted": odds_inserted}
+
+
+def _ingest_basketball_batch_with_retry(
+    db: Database,
+    *,
+    league_code: str,
+    rows: list[dict[str, str | None]],
+    source_name: str,
+    match_window_hours: int,
+    batch_number: int,
+    committed_rows: int,
+) -> dict[str, int]:
+    for attempt in range(3):
+        try:
+            return _ingest_basketball_batch(
+                db,
+                league_code=league_code,
+                rows=rows,
+                source_name=source_name,
+                match_window_hours=match_window_hours,
+            )
+        except OperationalError as exc:
+            if attempt == 2:
+                raise RuntimeError(
+                    f"Basketball CSV batch {batch_number} failed after 3 connection attempts; "
+                    f"{committed_rows} source rows were committed in earlier batches. "
+                    "Re-running the same CSV is safe and will resume idempotently."
+                ) from exc
+            time.sleep(2**attempt)
+    raise RuntimeError("Basketball CSV batch retry loop exited unexpectedly")
+
+
+def ingest_basketball_csv_text(
+    db: Database,
+    *,
+    league_code: str,
+    csv_text: str,
+    source_name: str = SOURCE_NAME,
+    match_window_hours: int = 36,
+    batch_size: int = 250,
+) -> dict[str, int]:
+    """Ingest results in retryable transactions; re-running the same CSV is idempotent."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be greater than zero")
+
+    reader = csv.DictReader(io.StringIO(csv_text.lstrip("\ufeff")))
+    matches_upserted = 0
+    odds_inserted = 0
+    source_rows_read = 0
+    batch_number = 0
+    batch: list[dict[str, str | None]] = []
+
+    for row in reader:
+        source_rows_read += 1
+        batch.append(row)
+        if len(batch) < batch_size:
+            continue
+        batch_number += 1
+        result = _ingest_basketball_batch_with_retry(
+            db,
+            league_code=league_code,
+            rows=batch,
+            source_name=source_name,
+            match_window_hours=match_window_hours,
+            batch_number=batch_number,
+            committed_rows=source_rows_read - len(batch),
+        )
+        matches_upserted += result["matches_upserted"]
+        odds_inserted += result["odds_inserted"]
+        batch = []
+
+    if batch:
+        batch_number += 1
+        result = _ingest_basketball_batch_with_retry(
+            db,
+            league_code=league_code,
+            rows=batch,
+            source_name=source_name,
+            match_window_hours=match_window_hours,
+            batch_number=batch_number,
+            committed_rows=source_rows_read - len(batch),
+        )
+        matches_upserted += result["matches_upserted"]
+        odds_inserted += result["odds_inserted"]
 
     return {"matches_upserted": matches_upserted, "odds_inserted": odds_inserted}

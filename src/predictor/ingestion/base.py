@@ -128,6 +128,7 @@ def upsert_match(
     went_to_ot: bool = False,
     finished_at: datetime | None = None,
     result_ingested_at: datetime | None = None,
+    match_window_hours: int = 36,
     conn: Any | None = None,
 ) -> str:
     """Idempotently upsert a match and its external source ID mapping."""
@@ -141,6 +142,7 @@ def upsert_match(
         home_team_id=home_team_id,
         away_team_id=away_team_id,
         kickoff_at=ko,
+        window_hours=match_window_hours,
         conn=conn,
     )
     if match_id is None:

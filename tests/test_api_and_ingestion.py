@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import os
 import unittest
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+from psycopg import OperationalError
 
 from tests.helpers import make_test_env
 from predictor.ingestion.balldontlie import ingest_games_payload
@@ -57,6 +59,77 @@ class TestApiAndIngestion(unittest.TestCase):
         response = self.client.get("/api/leagues?enabled_only=true", headers=self.headers)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), [])
+
+    def test_basketball_csv_narrow_match_window_preserves_consecutive_games(self) -> None:
+        csv_text = (
+            "date,season,home_team,away_team,home_score,away_score\n"
+            "2025-01-01,2024-25,Home Team,Away Team,100,90\n"
+            "2025-01-02,2024-25,Home Team,Away Team,101,91\n"
+        )
+        result = ingest_basketball_csv_text(
+            self.db,
+            league_code="NBA",
+            csv_text=csv_text,
+            match_window_hours=12,
+        )
+
+        self.assertEqual(result["matches_upserted"], 2)
+        matches = self.db.fetchall(
+            "SELECT match_id FROM matches WHERE league_code = ? AND season = ?",
+            ("NBA", "2024-25"),
+        )
+        self.assertEqual(len(matches), 2)
+
+    def test_basketball_csv_retries_batch_after_transient_connection_failure(self) -> None:
+        csv_text = (
+            "date,season,home_team,away_team,home_score,away_score\n"
+            "2025-01-01,2024-25,Home Team,Away Team,100,90\n"
+            "2025-01-02,2024-25,Home Team,Away Team,101,91\n"
+        )
+        original_connect = self.db.connect
+        connection_attempts = 0
+
+        @contextmanager
+        def fail_once():
+            nonlocal connection_attempts
+            connection_attempts += 1
+            if connection_attempts == 2:
+                raise OperationalError("simulated temporary disconnect")
+            with original_connect() as conn:
+                yield conn
+
+        with patch.object(self.db, "connect", side_effect=fail_once):
+            result = ingest_basketball_csv_text(
+                self.db,
+                league_code="NBA",
+                csv_text=csv_text,
+                match_window_hours=12,
+                batch_size=1,
+            )
+
+        self.assertEqual(result["matches_upserted"], 2)
+        self.assertEqual(connection_attempts, 3)
+        matches = self.db.fetchall(
+            "SELECT match_id FROM matches WHERE league_code = ? AND season = ?",
+            ("NBA", "2024-25"),
+        )
+        self.assertEqual(len(matches), 2)
+
+    def test_forecast_and_recommendation_model_views_execute_for_every_view(self) -> None:
+        for model_view in ("full-season", "last-5", "last-10", "opponent-reaction"):
+            with self.subTest(endpoint="forecasts", model_view=model_view):
+                response = self.client.get(
+                    f"/api/forecasts?league_code=NBA&model_view={model_view}",
+                    headers=self.headers,
+                )
+                self.assertEqual(response.status_code, 200)
+
+            with self.subTest(endpoint="recommendations", model_view=model_view):
+                response = self.client.get(
+                    f"/api/recommendations?league_code=NBA&model_view={model_view}",
+                    headers=self.headers,
+                )
+                self.assertEqual(response.status_code, 200)
 
     def test_match_market_grid_and_basketball_layout_are_present(self) -> None:
         response = self.client.get(

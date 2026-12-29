@@ -14,6 +14,7 @@ from predictor.web.app import (
     _build_pick_slots,
     _build_recommendations,
     _kelly_fraction,
+    _model_view_clause,
     _recommendation_edge,
 )
 
@@ -32,6 +33,20 @@ class RowsDatabase(Database):
 
 
 class TestRecommendationRanking(unittest.TestCase):
+    def test_model_view_clauses_use_only_bound_like_patterns(self) -> None:
+        expected_parameters = {
+            "full-season": ("%-last-5", "%-last-10", "%-opponent-reaction"),
+            "last-5": ("%-last-5",),
+            "last-10": ("%-last-10",),
+            "opponent-reaction": ("%-opponent-reaction",),
+        }
+        for model_view, expected in expected_parameters.items():
+            with self.subTest(model_view=model_view):
+                sql, params = _model_view_clause("f", model_view)
+                self.assertNotIn("%", sql)
+                self.assertEqual(sql.count("?"), len(params))
+                self.assertEqual(params, expected)
+
     def test_model_recommendation_prefers_positive_value_over_high_probability(self) -> None:
         rows = [
             {
@@ -249,29 +264,33 @@ class TestCalibrationSummary(unittest.TestCase):
     def setUp(self) -> None:
         self.config = load_config(Path(__file__).resolve().parents[1] / "config.yaml")
 
-    def test_probability_on_boundary_belongs_to_single_upper_bin(self) -> None:
-        rows = [
-            {
-                "probability": 0.55,
-                "market": "moneyline",
-                "league_code": "NBA",
-                "match_id": "m1",
-                "price_status": "captured",
-                "outcome_realized": 1.0,
-                "settlement_status": "win",
-                "brier_component": 0.2025,
-                "log_loss_component": log_loss_component(0.55, 1.0),
-                "rps_component": None,
-                "fair_prob_primary": 0.5,
-                "clv_odds_ratio": None,
-                "clv_fair_edge": None,
-            }
-        ]
+    def test_calibration_bins_are_lower_inclusive_upper_exclusive_and_include_one(self) -> None:
+        rows = []
+        for index, probability in enumerate((0.50, 0.55, 1.0)):
+            rows.append(
+                {
+                    "probability": probability,
+                    "market": "moneyline",
+                    "league_code": "NBA",
+                    "match_id": f"m{index}",
+                    "price_status": "captured",
+                    "outcome_realized": 1.0,
+                    "settlement_status": "win",
+                    "brier_component": (probability - 1.0) ** 2,
+                    "log_loss_component": log_loss_component(probability, 1.0),
+                    "rps_component": None,
+                    "fair_prob_primary": 0.5,
+                    "clv_odds_ratio": None,
+                    "clv_fair_edge": None,
+                }
+            )
         result = compute_calibration_summary(RowsDatabase(rows), self.config)
         bins = {band["bin"]: band for band in result["bands"]}
 
-        self.assertEqual(bins["[0.50, 0.55)"]["n"], 0)
+        self.assertEqual(bins["[0.50, 0.55)"]["n"], 1)
         self.assertEqual(bins["[0.55, 0.60)"]["n"], 1)
+        self.assertEqual(bins["[0.90, 1.00]"]["n"], 1)
+        self.assertEqual(sum(band["n"] for band in result["bands"]), len(rows))
 
     def test_log_loss_market_benchmark_is_reported(self) -> None:
         row = {

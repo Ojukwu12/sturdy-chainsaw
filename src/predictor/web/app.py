@@ -155,10 +155,10 @@ def _expected_return(row: dict[str, Any], odds: float) -> float | None:
 def _model_view_clause(alias: str, model_view: str) -> tuple[str, tuple[str, ...]]:
     if model_view == "full-season":
         return (
-            f"{alias}.model_version NOT LIKE '%-last-5' "
-            f"AND {alias}.model_version NOT LIKE '%-last-10' "
-            f"AND {alias}.model_version NOT LIKE '%-opponent-reaction'",
-            (),
+            f"{alias}.model_version NOT LIKE ? "
+            f"AND {alias}.model_version NOT LIKE ? "
+            f"AND {alias}.model_version NOT LIKE ?",
+            ("%-last-5", "%-last-10", "%-opponent-reaction"),
         )
     if model_view in ("last-5", "last-10", "opponent-reaction"):
         return f"{alias}.model_version LIKE ?", (f"%-{model_view}",)
@@ -946,11 +946,12 @@ def create_app(db: Database | None = None, cfg: AppConfig | None = None) -> Fast
             where.append("f.market = ?")
             params.append(market)
         if model_view:
-            if model_view == "full-season":
-                where.append("f.model_version NOT LIKE '%-last-5' AND f.model_version NOT LIKE '%-last-10' AND f.model_version NOT LIKE '%-opponent-reaction'")
-            elif model_view in ("last-5", "last-10", "opponent-reaction"):
-                where.append("f.model_version LIKE ?")
-                params.append(f"%-{model_view}")
+            try:
+                view_clause, view_params = _model_view_clause("f", model_view)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            where.append(view_clause)
+            params.extend(view_params)
         if kickoff_date:
             day_start = datetime.combine(kickoff_date, datetime.min.time(), tzinfo=timezone.utc)
             day_end = day_start + timedelta(days=1)
